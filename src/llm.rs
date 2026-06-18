@@ -45,20 +45,20 @@ pub struct LlmEngine {
 
 impl LlmEngine {
     pub fn new(config: &crate::manifest::ModelConfig) -> Result<Self> {
-        let provider = config.provider.as_deref().unwrap_or("local");
+        let provider = config.provider.as_deref().unwrap_or("nanos-llama");
 
         match provider {
-            "local" | "local-cpu" | "local-hybrid" => {
+            "nanos-llama" | "nanos-lamma" | "nanos-cpu" | "nanos-hybrid" | "local" | "local-cpu" | "local-hybrid" => {
                 let model_path = config.path.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("Local GGUF model path is required when provider is local")
+                    anyhow::anyhow!("Local GGUF model path is required when provider is local/llama")
                 })?;
                 let context_window = config.context_window;
 
                 let (tx, rx) = mpsc::channel::<LlmRequest>();
 
                 let path = model_path.clone();
-                let is_cpu = provider == "local-cpu";
-                let is_hybrid = provider == "local-hybrid";
+                let is_cpu = provider == "nanos-cpu" || provider == "local-cpu";
+                let is_hybrid = provider == "nanos-hybrid" || provider == "local-hybrid";
                 info!(
                     "Spawning dedicated LLM background thread for GGUF model: {}...",
                     path
@@ -68,10 +68,10 @@ impl LlmEngine {
 
                     // Detect platform GPU capability and offload all layers if available
                     let gpu_layers: u32 = if is_cpu {
-                        info!("local-cpu provider specified — running on CPU (0 layers offloaded)");
+                        info!("nanos-cpu provider specified — running on CPU (0 layers offloaded)");
                         0
                     } else if is_hybrid {
-                        info!("local-hybrid provider specified — running on both Metal and CPU (12 layers offloaded)");
+                        info!("nanos-hybrid provider specified — running on both Metal and CPU (12 layers offloaded)");
                         12
                     } else if cfg!(target_os = "macos") {
                         info!("Detected macOS — enabling Metal GPU offload (all layers)");
@@ -455,9 +455,9 @@ except Exception as e:
                     backend: EngineBackend::Mlx { tx },
                 })
             }
-            "rust" => {
+            "nanos-rust" | "rust" => {
                 let model_path = config.path.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("Rust model path is required when provider is rust")
+                    anyhow::anyhow!("Rust model path is required when provider is nanos-rust")
                 })?;
                 
                 let model_path_buf = std::path::Path::new(model_path);

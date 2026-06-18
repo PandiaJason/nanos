@@ -109,7 +109,7 @@ Instead of compiling the matrix math of heavy LLM runtimes into WASM (which adds
 
 To provide absolute flexibility, `nanos` separates the sandboxed agent from the physical LLM execution layer, supporting three distinct engine backend classes.
 
-### 1. Pure Rust Llama-2 Engine (`provider: "rust"`)
+### 1. Pure Rust Llama-2 Engine (`provider: "nanos-rust"`)
 A custom CPU-only Llama-2 inference engine built entirely in 100% Rust inside [src/rust_llama.rs](src/rust_llama.rs). It compiles statically with zero external dynamic runtime or build dependencies.
 
 *   **Zero-Allocation Inference Loop**: Pre-allocates all activations, projection buffers, attention scores, and KV Cache arrays in a single `RunState` memory layout during engine initialization, preventing memory fragmentation and page faults.
@@ -126,7 +126,7 @@ For large-scale models (3B+ parameters), `nanos` integrates Apple’s official d
 *   **Real-Time Token Streaming**: Streams decoded tokens back to the host process via standard stdout/stderr streams to display tokens instantly.
 *   **Throughput**: Generates at **137.6 - 205.1 tokens/sec** on macOS for Qwen 2.5 Coder 0.5B.
 
-### 3. Local GGUF Metal/CUDA (`provider: "local"`)
+### 3. Local GGUF Metal/CUDA (`provider: "nanos-llama"`)
 Native bindings to C++ `llama.cpp` using static Metal shader GPU offload on macOS and CUDA Toolkit page-locked allocations on Linux. It is ideal for standardized GGUF models requiring fast startup times and hardware GPU acceleration.
 
 ---
@@ -197,7 +197,7 @@ Our benchmark harness evaluates both CPU and GPU performance across key paramete
 
 To provide developers with maximum flexibility, `nanos` supports multiple backend engine execution layers. Here is the head-to-head comparison of our local GPU/CPU execution backends running the **Qwen 2.5 Coder 0.5B** model:
 
-| Metric / Dimension | **nanos GGUF CPU** (`provider: "local-cpu"`) | **nanos GGUF Hybrid** (`provider: "local-hybrid"`) | **Apple MLX persistent Daemon** (`provider: "mlx"`) | **nanos Local C++ Metal** (`provider: "local"`) |
+| Metric / Dimension | **nanos GGUF CPU** (`provider: "nanos-cpu"`) | **nanos GGUF Hybrid** (`provider: "nanos-hybrid"`) | **Apple MLX persistent Daemon** (`provider: "mlx"`) | **nanos Local C++ Metal** (`provider: "nanos-llama"`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Model Format** | GGUF Q4_K_M | GGUF Q4_K_M | MLX 4-bit | GGUF Q4_K_M |
 | **Generation Speed** | **125.6 tok/sec** | 92.6 tok/sec | 137.6 tok/sec (up to 205.1 tok/s*) | **151.2 tok/sec** |
@@ -206,9 +206,10 @@ To provide developers with maximum flexibility, `nanos` supports multiple backen
 | **Hardware Used** | CPU (4 threads optimized) | Hybrid CPU+Metal (12 layers offloaded) | Apple Silicon GPU (Metal) | Apple Silicon GPU (Metal, 2 threads optimized) |
 | **RAM Footprint** | **~300 MB** | ~300 MB | ~500 MB (Python VM) | ~300 MB |
 
-*\*Note: High throughput figures on MLX reflect connected-power states; battery management on macOS limits GPU clock speeds, throttling performance across backends by ~1.8x.*
+*Note: High throughput figures on MLX reflect connected-power states; battery management on macOS limits GPU clock speeds, throttling performance across backends by ~1.8x.*
 
-*\*\*Note: The high prompt ingest speed on Metal GPU is achieved because the entire prompt context is evaluated in a single parallelized GPU pass using unified memory buffers. Other backends (like CPU and MLX Daemon) incur thread synchronization and process boundary I/O latencies.*
+* \*\*Note: The high prompt ingest speed on Metal GPU is achieved because the entire prompt context is evaluated in a single parallelized GPU pass using unified memory buffers. Other backends (like CPU and MLX Daemon) incur thread synchronization and process boundary I/O latencies.
+* \*\*\*Note: The Pure Rust CPU Llama-2 Engine (`provider: "nanos-rust"`) is omitted from the Qwen comparison table because it only supports Llama-2 model architectures in the custom `.bin` weight format (e.g., `stories15M.bin`) and cannot load or run Qwen models.
 
 ### Run the Host vs. Docker Benchmark
 Anyone can reproduce and audit the virtualization overhead comparison metrics by executing:
@@ -404,9 +405,9 @@ Every agent is defined by a `.nano` YAML configuration file:
 ```yaml
 name: "nanos-js-agent"       # Name of the agent instance
 model:
-  provider: "ollama"         # LLM Provider: 'ollama' | 'openai' | 'local' (GGUF) | 'mlx' (MLX GPU) | 'rust' (pure Rust)
+  provider: "ollama"         # LLM Provider: 'ollama' | 'openai' | 'nanos-llama' (GGUF GPU) | 'nanos-cpu' (GGUF CPU) | 'nanos-hybrid' | 'mlx' | 'nanos-rust' (pure Rust)
   model_name: "qwen2.5-coder:0.5b" # Model name (for ollama/openai/mlx)
-  path: "models/qwen.gguf"   # Model path (GGUF for 'local', .bin architecture file for 'rust')
+  path: "models/qwen.gguf"   # Model path (GGUF for 'nanos-llama', .bin architecture file for 'nanos-rust')
   context_window: 4096       # Context size limit
   api_url: "http://..."      # Custom API URL (optional)
   api_key: "sk-..."          # Custom API Key (optional)

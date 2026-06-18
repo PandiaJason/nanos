@@ -1,6 +1,6 @@
 name: "bench-local-qwen05b"
 model:
-  provider: "local"
+  provider: "nanos-llama"
   path: "models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"
   context_window: 2048
 resources:

@@ -1,6 +1,6 @@
 name: "nanos-bench-agent"
 model:
-  provider: "local"
+  provider: "nanos-llama"
   path: "models/qwen3-4b-q4km.gguf"
   context_window: 2048
 resources:

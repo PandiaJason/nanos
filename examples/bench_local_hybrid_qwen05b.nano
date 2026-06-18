@@ -1,6 +1,6 @@
 name: "bench-local-hybrid-qwen05b"
 model:
-  provider: "local-hybrid"
+  provider: "nanos-hybrid"
   path: "models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"
   context_window: 2048
 resources:

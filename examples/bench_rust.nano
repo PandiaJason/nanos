@@ -1,6 +1,6 @@
 name: "bench-rust"
 model:
-  provider: "rust"
+  provider: "nanos-rust"
   path: "models/stories15M.bin"
   context_window: 256
 resources:
