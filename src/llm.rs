@@ -213,12 +213,12 @@ impl LlmEngine {
                                 .expect("Static JSON proposal grammar must be valid");
                             Some(llama_cpp_2::sampling::LlamaSampler::chain_simple([
                                 grammar,
-                                llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.2, 0.0, 0.0),
+                                llama_cpp_2::sampling::LlamaSampler::penalties(64, 1.06, 0.0, 0.0),
                                 llama_cpp_2::sampling::LlamaSampler::greedy(),
                             ]))
                         } else {
                             Some(llama_cpp_2::sampling::LlamaSampler::chain_simple([
-                                llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.12, 0.0, 0.0),
+                                llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.10, 0.0, 0.0),
                                 llama_cpp_2::sampling::LlamaSampler::greedy(),
                             ]))
                         };

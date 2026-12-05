@@ -21,8 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tower_http::cors::CorsLayer;
 
 const MODEL: &str = "qwen2.5-coder:1.5b";
-const DEFAULT_LEARN_MAX_TOKENS: usize = 640;
-const DEFAULT_BUILD_MAX_TOKENS: usize = 520;
+const CONTEXT_WINDOW: u32 = 16384;
 struct AppState {
     engine: LlmEngine,
     slot: Arc<Semaphore>,
@@ -74,7 +73,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         ));
     }
     if body.format.is_some() {
-        prompt.push_str("<|im_start|>user\nReturn the requested JSON now. Include one function in code and one short sentence in explanation. Do not repeat.\n<|im_end|>\n");
+        prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise paragraph). Do not output a stub.\n<|im_end|>\n");
     }
     prompt.push_str("<|im_start|>assistant\n");
     let engine = state.clone();
@@ -84,18 +83,13 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         .as_ref()
         .and_then(|o| o.num_predict)
         .filter(|&n| n > 0)
-        .map(|n| (n as usize).min(2048))
-        .unwrap_or(if structured {
-            DEFAULT_BUILD_MAX_TOKENS
-        } else {
-            DEFAULT_LEARN_MAX_TOKENS
-        });
+        .map(|n| n as usize);
 
     if body.stream && !structured {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let (std_tx, std_rx) = std_mpsc::channel::<String>();
         let forward_tx = tx.clone();
-        std::thread::spawn(move || {
+        let forward_handle = std::thread::spawn(move || {
             while let Ok(piece) = std_rx.recv() {
                 let line = format!(
                     "{}\n",
@@ -108,7 +102,9 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         });
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            match engine.engine.infer_with_options(&prompt, false, Some(max_tokens), Some(std_tx)) {
+            let res = engine.engine.infer_with_options(&prompt, false, max_tokens, Some(std_tx));
+            let _ = forward_handle.join();
+            match res {
                 Ok(reply) if reply.stop_reason != "error" => {
                     let done_line = format!(
                         "{}\n",
@@ -141,7 +137,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         let _permit = permit;
         engine
             .engine
-            .infer_with_options(&prompt, structured, Some(max_tokens), None)
+            .infer_with_options(&prompt, structured, max_tokens, None)
     })
     .await;
     match result {
@@ -196,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(Path::new(&model_path).is_file(), "Model file not found");
     let engine = LlmEngine::new(&ModelConfig {
         path: Some(model_path.to_string_lossy().into_owned()),
-        context_window: 4096,
+        context_window: CONTEXT_WINDOW,
         provider: Some("nanos-llama".into()),
         api_url: None,
         api_key: None,
