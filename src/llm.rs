@@ -19,6 +19,7 @@ pub struct LlmResponse {
 
 pub struct LlmRequest {
     pub prompt: String,
+    pub json: bool,
     pub reply: mpsc::Sender<LlmResponse>,
 }
 
@@ -180,6 +181,15 @@ impl LlmEngine {
                         let mut generated_tokens: usize = 0;
                         let gen_start = std::time::Instant::now();
                         let mut stop_reason = "length";
+                        let mut sampler = if req.json {
+                            let grammar = llama_cpp_2::sampling::LlamaSampler::grammar(&model, JSON_PROPOSAL_GRAMMAR, "root")
+                                .expect("Static JSON proposal grammar must be valid");
+                            Some(llama_cpp_2::sampling::LlamaSampler::chain_simple([
+                                grammar,
+                                llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.2, 0.0, 0.0),
+                                llama_cpp_2::sampling::LlamaSampler::greedy(),
+                            ]))
+                        } else { None };
 
                         // ── GENERATION LOOP: Maximum throughput path ──
                         while generated_tokens < max_gen_tokens {
@@ -188,7 +198,10 @@ impl LlmEngine {
                             let logits = ctx.get_logits_ith(batch.n_tokens() - 1);
                             let best_idx = argmax(logits);
                             let best_logit = logits[best_idx];
-                            let best_id = llama_cpp_2::token::LlamaToken::new(best_idx as i32);
+                            let best_id = match sampler.as_mut() {
+                                Some(sampler) => sampler.sample(&ctx, batch.n_tokens() - 1),
+                                None => llama_cpp_2::token::LlamaToken::new(best_idx as i32),
+                            };
 
                             // NaN safety: if best_logit is NaN, all logits are corrupt
                             if best_logit.is_nan() {
@@ -284,11 +297,10 @@ try:
             continue
         req = json.loads(line)
         messages = req["messages"]
-        context_limit = req["context_limit"]
+        max_tokens = req.get("max_tokens", 256)
         
         prompt_str = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         prompt_tokens = tok.encode(prompt_str)
-        max_tokens = max(0, context_limit - len(prompt_tokens))
         prompt_start = time.time()
         
         tokens_out = []
@@ -363,7 +375,6 @@ except Exception as e:
                 info!("MLX daemon is READY.");
 
                 let (tx, rx) = mpsc::channel::<LlmRequest>();
-                let context_limit = config.context_window;
                 
                 std::thread::spawn(move || {
                     let mut reader = reader;
@@ -374,7 +385,7 @@ except Exception as e:
                         let messages = parse_chatml_to_json_messages(&req.prompt);
                         let payload = serde_json::json!({
                             "messages": messages,
-                            "context_limit": context_limit
+                            "max_tokens": 256
                         });
                         
                         let payload_str = match serde_json::to_string(&payload) {
@@ -528,11 +539,20 @@ except Exception as e:
     }
 
     pub fn infer(&self, prompt: &str) -> Result<LlmResponse> {
+        self.infer_with_format(prompt, false)
+    }
+
+    pub fn infer_json(&self, prompt: &str) -> Result<LlmResponse> {
+        self.infer_with_format(prompt, true)
+    }
+
+    fn infer_with_format(&self, prompt: &str, json: bool) -> Result<LlmResponse> {
         match &self.backend {
             EngineBackend::Local { tx } => {
                 let (reply_tx, reply_rx) = mpsc::channel();
                 tx.send(LlmRequest {
                     prompt: prompt.to_string(),
+                    json,
                     reply: reply_tx,
                 })
                 .context("Failed to send prompt to LLM thread")?;
@@ -546,6 +566,7 @@ except Exception as e:
                 let (reply_tx, reply_rx) = mpsc::channel();
                 tx.send(LlmRequest {
                     prompt: prompt.to_string(),
+                    json,
                     reply: reply_tx,
                 })
                 .context("Failed to send prompt to MLX daemon thread")?;
@@ -601,11 +622,6 @@ except Exception as e:
                     }
                 }
 
-                anyhow::ensure!(transformer.config.seq_len >= 2, "Model context window is too small");
-                if tokens.len() >= transformer.config.seq_len {
-                    let drop_count = tokens.len() - (transformer.config.seq_len - 1);
-                    tokens.drain(..drop_count);
-                }
                 let prompt_eval_ms = start_prompt.elapsed().as_secs_f64() * 1000.0;
                 
                 let mut response = String::new();
@@ -620,8 +636,7 @@ except Exception as e:
                     pos += 1;
                 }
 
-                let max_gen_tokens = remaining_generation_capacity(transformer.config.seq_len, pos);
-                let mut stop_reason = "length";
+                let max_gen_tokens = 128;
                 let mut prev_token = next_token;
                 
                 for _ in 0..max_gen_tokens {
@@ -630,8 +645,7 @@ except Exception as e:
 
                     let best_idx = argmax(&state.logits);
 
-                    if best_idx == 2 {
-                        stop_reason = "stop";
+                    if best_idx == 2 || pos >= transformer.config.seq_len {
                         break;
                     }
 
@@ -649,7 +663,7 @@ except Exception as e:
                 let gen_ms = start_gen.elapsed().as_secs_f64() * 1000.0;
 
                 Ok(LlmResponse {
-                    stop_reason,
+                    stop_reason: "unknown",
                     response,
                     prompt_tokens: tokens.len() as u32,
                     gen_tokens,
@@ -811,3 +825,9 @@ mod generation_budget_tests {
         assert_eq!(remaining_generation_capacity(8192, 9000), 0);
     }
 }
+
+const JSON_PROPOSAL_GRAMMAR: &str = r#"
+root ::= "{" ws "\"code\"" ws ":" ws string ws "," ws "\"explanation\"" ws ":" ws string ws "}" ws
+string ::= "\"" ([^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]))* "\""
+ws ::= [ \t\n\r]*
+"#;

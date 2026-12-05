@@ -61,6 +61,10 @@ One runtime. No localhost tool daemons. No JSON RPC loops. No serialization tax.
 
 ---
 
+## Local ALGO(n) model setup
+
+For the experimental ALGO(n) bridge, install the default Qwen 2.5 Coder 1.5B GGUF model with `python3 scripts/install_model.py`. The script downloads and verifies the model into `~/.nanos/models`; it does not require Ollama. Use `--from-file /path/to/model.gguf` to copy a compatible existing model instead. Set `NANOS_MODEL_DIR` to choose a different model directory.
+
 ## Features
 
 *   **Capability-Isolated WASM Sandbox**: Every agent runs inside a strict, metered `wasmtime` store with WASM linear memory isolation, fuel limits to prevent infinite loops, and strict memory caps.
