@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout nanos
         uses: actions/checkout@v4
