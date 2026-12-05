@@ -16,8 +16,11 @@ if ! pkg-config --exists gtk+-3.0 libcurl; then
 fi
 
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN"
-cargo build --release --manifest-path "$bridge_dir/Cargo.toml" --features portable-desktop
 cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
+# Newer Cargo versions place build scripts under target/release/build/<pkg>/<hash>/out;
+# llama-cpp-sys-2 hard-links dynamic libs to <OUT_DIR>/../../../deps, which points at target/release/build/deps.
+mkdir -p "$cargo_target/release/deps" "$cargo_target/release/build/deps"
+cargo build --release --manifest-path "$bridge_dir/Cargo.toml" --features portable-desktop
 
 mkdir -p "$out_dir"
 cp "$cargo_target/release/algo-nanos-bridge" "$out_dir/algo-nanos-bridge"
@@ -30,7 +33,7 @@ for lib in "$cargo_target"/release/*.so*; do
     cp -a "$lib" "$out_dir/"
   fi
 done
-llama_out=$(ls -td "$cargo_target"/release/build/llama-cpp-sys-2-*/out 2>/dev/null | head -n 1 || true)
+llama_out=$(find "$cargo_target/release/build" -maxdepth 4 -type d -path "*llama-cpp-sys-2*/out" 2>/dev/null | head -n 1 || true)
 if [ -n "$llama_out" ]; then
   for sub in lib backends; do
     if [ -d "$llama_out/$sub" ]; then

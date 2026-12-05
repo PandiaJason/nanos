@@ -12,8 +12,12 @@ if (Test-Path $OutDir) {
   throw "Output already exists: $OutDir. Choose a different output path."
 }
 
-cargo build --release --manifest-path (Join-Path $bridgeDir "Cargo.toml") --features portable-desktop
 $cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $bridgeDir "target" }
+# Ensure target/release/deps and target/release/build/deps both exist for llama-cpp-sys-2 hard links
+New-Item -ItemType Directory -Path (Join-Path $cargoTarget "release\deps") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $cargoTarget "release\build\deps") -Force | Out-Null
+
+cargo build --release --manifest-path (Join-Path $bridgeDir "Cargo.toml") --features portable-desktop
 $bridgeExe = Join-Path $cargoTarget "release\algo-nanos-bridge.exe"
 if (-not (Test-Path $bridgeExe)) {
   throw "Missing compiled bridge binary at $bridgeExe"
@@ -26,11 +30,11 @@ Copy-Item $bridgeExe (Join-Path $OutDir "algo-nanos-bridge.exe")
 Get-ChildItem -Path (Join-Path $cargoTarget "release") -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
   Copy-Item $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
 }
-$llamaOut = Get-ChildItem -Path (Join-Path $cargoTarget "release\build") -Filter "llama-cpp-sys-2-*" -Directory -ErrorAction SilentlyContinue |
-  ForEach-Object { Join-Path $_.FullName "out" } |
-  Where-Object { Test-Path $_ } |
-  Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending |
-  Select-Object -First 1
+$llamaOut = Get-ChildItem -Path (Join-Path $cargoTarget "release\build") -Directory -Recurse -Filter "out" -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -like "*llama-cpp-sys-2*" } |
+  Sort-Object LastWriteTimeUtc -Descending |
+  Select-Object -First 1 |
+  ForEach-Object { $_.FullName }
 if ($llamaOut) {
   foreach ($sub in @("bin", "backends")) {
     $subDir = Join-Path $llamaOut $sub
