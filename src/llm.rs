@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 
 pub struct LlmResponse {
+    pub stop_reason: &'static str,
     pub response: String,
     pub prompt_tokens: u32,
     pub gen_tokens: u32,
@@ -53,6 +54,7 @@ impl LlmEngine {
                     anyhow::anyhow!("Local GGUF model path is required when provider is local/llama")
                 })?;
                 let context_window = config.context_window;
+                anyhow::ensure!(context_window >= 2, "Context window must contain at least two tokens");
 
                 let (tx, rx) = mpsc::channel::<LlmRequest>();
 
@@ -142,10 +144,9 @@ impl LlmEngine {
                             .str_to_token(&req.prompt, llama_cpp_2::model::AddBos::Always)
                             .expect("Failed to tokenize");
 
-                        // Reserve space for generation; truncate prompt if it exceeds budget
-                        let max_gen_tokens: usize = 256;
-                        let max_prompt_tokens =
-                            (context_window as usize).saturating_sub(max_gen_tokens);
+                        // Use all available context for the prompt and generation.
+                        // At least one position must remain for a generated token.
+                        let max_prompt_tokens = (context_window as usize).saturating_sub(1);
                         let tokens = if all_tokens.len() > max_prompt_tokens {
                             info!(
                                 "Truncating prompt from {} to {} tokens",
@@ -156,6 +157,8 @@ impl LlmEngine {
                         } else {
                             &all_tokens[..]
                         };
+
+                        let max_gen_tokens = remaining_generation_capacity(context_window as usize, tokens.len());
 
                         // ── OPTIMIZATION: Reuse batch, just clear it ──
                         batch.clear();
@@ -176,6 +179,7 @@ impl LlmEngine {
                         let mut n_cur = batch.n_tokens();
                         let mut generated_tokens: usize = 0;
                         let gen_start = std::time::Instant::now();
+                        let mut stop_reason = "length";
 
                         // ── GENERATION LOOP: Maximum throughput path ──
                         while generated_tokens < max_gen_tokens {
@@ -189,10 +193,12 @@ impl LlmEngine {
                             // NaN safety: if best_logit is NaN, all logits are corrupt
                             if best_logit.is_nan() {
                                 info!("NaN logit detected — aborting generation");
+                                stop_reason = "error";
                                 break;
                             }
 
-                            if best_id == model.token_eos() {
+                            if model.is_eog_token(best_id) {
+                                stop_reason = "stop";
                                 break;
                             }
 
@@ -235,6 +241,7 @@ impl LlmEngine {
                         let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
 
                         let _ = req.reply.send(LlmResponse {
+                            stop_reason,
                             response,
                             prompt_tokens: tokens.len() as u32,
                             gen_tokens: generated_tokens as u32,
@@ -277,10 +284,11 @@ try:
             continue
         req = json.loads(line)
         messages = req["messages"]
-        max_tokens = req.get("max_tokens", 256)
+        context_limit = req["context_limit"]
         
         prompt_str = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         prompt_tokens = tok.encode(prompt_str)
+        max_tokens = max(0, context_limit - len(prompt_tokens))
         prompt_start = time.time()
         
         tokens_out = []
@@ -355,6 +363,7 @@ except Exception as e:
                 info!("MLX daemon is READY.");
 
                 let (tx, rx) = mpsc::channel::<LlmRequest>();
+                let context_limit = config.context_window;
                 
                 std::thread::spawn(move || {
                     let mut reader = reader;
@@ -365,13 +374,14 @@ except Exception as e:
                         let messages = parse_chatml_to_json_messages(&req.prompt);
                         let payload = serde_json::json!({
                             "messages": messages,
-                            "max_tokens": 256
+                            "context_limit": context_limit
                         });
                         
                         let payload_str = match serde_json::to_string(&payload) {
                             Ok(s) => s,
                             Err(e) => {
                                 let _ = req.reply.send(LlmResponse {
+                                    stop_reason: "unknown",
                                     response: format!("Failed to serialize request: {}", e),
                                     prompt_tokens: 0,
                                     gen_tokens: 0,
@@ -385,6 +395,7 @@ except Exception as e:
                         use std::io::Write;
                         if let Err(e) = writeln!(stdin, "{}", payload_str).and_then(|_| stdin.flush()) {
                             let _ = req.reply.send(LlmResponse {
+                                stop_reason: "unknown",
                                 response: format!("Failed to write to MLX daemon: {}", e),
                                 prompt_tokens: 0,
                                 gen_tokens: 0,
@@ -400,6 +411,7 @@ except Exception as e:
                             match reader.read_line(&mut line) {
                                 Ok(0) => {
                                     let _ = req.reply.send(LlmResponse {
+                                        stop_reason: "unknown",
                                         response: "MLX daemon connection lost".to_string(),
                                         prompt_tokens: 0,
                                         gen_tokens: 0,
@@ -414,6 +426,7 @@ except Exception as e:
                                         if let Ok(result) = serde_json::from_str::<serde_json::Value>(trimmed) {
                                             if let Some(err) = result.get("error").and_then(|e| e.as_str()) {
                                                 let _ = req.reply.send(LlmResponse {
+                                                    stop_reason: "unknown",
                                                     response: format!("MLX error: {}", err),
                                                     prompt_tokens: 0,
                                                     gen_tokens: 0,
@@ -423,6 +436,7 @@ except Exception as e:
                                             } else {
                                                 let response_text = result["response"].as_str().unwrap_or("").to_string();
                                                 let _ = req.reply.send(LlmResponse {
+                                                    stop_reason: "unknown",
                                                     response: response_text,
                                                     prompt_tokens: result["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                                                     gen_tokens: result["gen_tokens"].as_u64().unwrap_or(0) as u32,
@@ -436,6 +450,7 @@ except Exception as e:
                                 }
                                 Err(e) => {
                                     let _ = req.reply.send(LlmResponse {
+                                        stop_reason: "unknown",
                                         response: format!("Failed to read from MLX daemon: {}", e),
                                         prompt_tokens: 0,
                                         gen_tokens: 0,
@@ -586,6 +601,11 @@ except Exception as e:
                     }
                 }
 
+                anyhow::ensure!(transformer.config.seq_len >= 2, "Model context window is too small");
+                if tokens.len() >= transformer.config.seq_len {
+                    let drop_count = tokens.len() - (transformer.config.seq_len - 1);
+                    tokens.drain(..drop_count);
+                }
                 let prompt_eval_ms = start_prompt.elapsed().as_secs_f64() * 1000.0;
                 
                 let mut response = String::new();
@@ -600,7 +620,8 @@ except Exception as e:
                     pos += 1;
                 }
 
-                let max_gen_tokens = 128;
+                let max_gen_tokens = remaining_generation_capacity(transformer.config.seq_len, pos);
+                let mut stop_reason = "length";
                 let mut prev_token = next_token;
                 
                 for _ in 0..max_gen_tokens {
@@ -609,7 +630,8 @@ except Exception as e:
 
                     let best_idx = argmax(&state.logits);
 
-                    if best_idx == 2 || pos >= transformer.config.seq_len {
+                    if best_idx == 2 {
+                        stop_reason = "stop";
                         break;
                     }
 
@@ -627,6 +649,7 @@ except Exception as e:
                 let gen_ms = start_gen.elapsed().as_secs_f64() * 1000.0;
 
                 Ok(LlmResponse {
+                    stop_reason,
                     response,
                     prompt_tokens: tokens.len() as u32,
                     gen_tokens,
@@ -676,6 +699,7 @@ except Exception as e:
                 println!("{}", text);
 
                 Ok(LlmResponse {
+                    stop_reason: "unknown",
                     response: text,
                     prompt_tokens,
                     gen_tokens: completion_tokens,
@@ -769,4 +793,21 @@ fn argmax(slice: &[f32]) -> usize {
     }
     
     best_idx
+}
+
+fn remaining_generation_capacity(context_size: usize, prompt_size: usize) -> usize {
+    context_size.saturating_sub(prompt_size)
+}
+
+#[cfg(test)]
+mod generation_budget_tests {
+    use super::remaining_generation_capacity;
+
+    #[test]
+    fn generation_uses_all_remaining_context() {
+        assert_eq!(remaining_generation_capacity(8192, 1000), 7192);
+        assert_eq!(remaining_generation_capacity(8192, 8191), 1);
+        assert_eq!(remaining_generation_capacity(8192, 8192), 0);
+        assert_eq!(remaining_generation_capacity(8192, 9000), 0);
+    }
 }
