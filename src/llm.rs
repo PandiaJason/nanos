@@ -20,6 +20,8 @@ pub struct LlmResponse {
 pub struct LlmRequest {
     pub prompt: String,
     pub json: bool,
+    pub max_tokens: Option<usize>,
+    pub stream: Option<mpsc::Sender<String>>,
     pub reply: mpsc::Sender<LlmResponse>,
 }
 
@@ -129,6 +131,7 @@ impl LlmEngine {
                     // Pre-allocate batch for reuse
                     let mut batch =
                         llama_cpp_2::llama_batch::LlamaBatch::new(context_window as usize, 1);
+                    let mut prev_tokens: Vec<llama_cpp_2::token::LlamaToken> = Vec::new();
 
                     info!(
                         "Background thread: Persistent context created (threads={}, flash_attn=forced, kv=F16).",
@@ -137,9 +140,6 @@ impl LlmEngine {
 
                     for req in rx {
                         info!("Background thread: LLM received native prompt from WASM queue.");
-
-                        // ── OPTIMIZATION: Clear KV cache instead of recreating context ──
-                        ctx.clear_kv_cache();
 
                         let all_tokens = model
                             .str_to_token(&req.prompt, llama_cpp_2::model::AddBos::Always)
@@ -159,16 +159,40 @@ impl LlmEngine {
                             &all_tokens[..]
                         };
 
-                        let max_gen_tokens = remaining_generation_capacity(context_window as usize, tokens.len());
+                        let remaining_cap = remaining_generation_capacity(context_window as usize, tokens.len());
+                        let max_gen_tokens = req
+                            .max_tokens
+                            .map(|limit| limit.min(remaining_cap))
+                            .unwrap_or(remaining_cap);
+
+                        // Reuse cached KV prefix when system/context tokens match the prior turn.
+                        let common_prefix = prev_tokens
+                            .iter()
+                            .zip(tokens.iter())
+                            .take(tokens.len().saturating_sub(1))
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let start_pos = if common_prefix > 0
+                            && ctx
+                                .clear_kv_cache_seq(Some(0), Some(common_prefix as u32), None)
+                                .unwrap_or(false)
+                        {
+                            common_prefix
+                        } else {
+                            ctx.clear_kv_cache();
+                            0
+                        };
 
                         // ── OPTIMIZATION: Reuse batch, just clear it ──
                         batch.clear();
 
-                        let last_index = (tokens.len() - 1) as i32;
-                        for (i, token) in (0_i32..).zip(tokens.iter()) {
-                            let is_last = i == last_index;
+                        let suffix = &tokens[start_pos..];
+                        let last_index = suffix.len() - 1;
+                        for (offset, token) in suffix.iter().enumerate() {
+                            let pos = (start_pos + offset) as i32;
+                            let is_last = offset == last_index;
                             batch
-                                .add(*token, i, &[0], is_last)
+                                .add(*token, pos, &[0], is_last)
                                 .expect("Failed to add token to batch");
                         }
 
@@ -176,8 +200,11 @@ impl LlmEngine {
                         ctx.decode(&mut batch).expect("Failed to decode prompt batch");
                         let prompt_eval_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;
 
+                        prev_tokens.clear();
+                        prev_tokens.extend_from_slice(tokens);
+
                         let mut response = String::with_capacity(max_gen_tokens * 8);
-                        let mut n_cur = batch.n_tokens();
+                        let mut n_cur = tokens.len() as i32;
                         let mut generated_tokens: usize = 0;
                         let gen_start = std::time::Instant::now();
                         let mut stop_reason = "length";
@@ -189,26 +216,38 @@ impl LlmEngine {
                                 llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.2, 0.0, 0.0),
                                 llama_cpp_2::sampling::LlamaSampler::greedy(),
                             ]))
-                        } else { None };
+                        } else {
+                            Some(llama_cpp_2::sampling::LlamaSampler::chain_simple([
+                                llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.12, 0.0, 0.0),
+                                llama_cpp_2::sampling::LlamaSampler::greedy(),
+                            ]))
+                        };
 
                         // ── GENERATION LOOP: Maximum throughput path ──
                         while generated_tokens < max_gen_tokens {
-                            // Direct raw logits access — bypasses LlamaTokenData iterator
-                            // get_logits_ith returns &[f32] of length n_vocab (raw pointer)
-                            let logits = ctx.get_logits_ith(batch.n_tokens() - 1);
-                            let best_idx = argmax(logits);
-                            let best_logit = logits[best_idx];
+                            let logit_idx = batch.n_tokens() - 1;
+                            let logits = ctx.get_logits_ith(logit_idx);
                             let best_id = match sampler.as_mut() {
-                                Some(sampler) => sampler.sample(&ctx, batch.n_tokens() - 1),
-                                None => llama_cpp_2::token::LlamaToken::new(best_idx as i32),
+                                Some(sampler) => {
+                                    if logits.first().is_some_and(|v| v.is_nan()) {
+                                        info!("NaN logit detected — aborting generation");
+                                        prev_tokens.clear();
+                                        stop_reason = "error";
+                                        break;
+                                    }
+                                    sampler.sample(&ctx, logit_idx)
+                                }
+                                None => {
+                                    let best_idx = argmax(logits);
+                                    if logits[best_idx].is_nan() {
+                                        info!("NaN logit detected — aborting generation");
+                                        prev_tokens.clear();
+                                        stop_reason = "error";
+                                        break;
+                                    }
+                                    llama_cpp_2::token::LlamaToken::new(best_idx as i32)
+                                }
                             };
-
-                            // NaN safety: if best_logit is NaN, all logits are corrupt
-                            if best_logit.is_nan() {
-                                info!("NaN logit detected — aborting generation");
-                                stop_reason = "error";
-                                break;
-                            }
 
                             if model.is_eog_token(best_id) {
                                 stop_reason = "stop";
@@ -234,9 +273,13 @@ impl LlmEngine {
                                     }
                                 }
                             };
+                            if let Some(stream_tx) = &req.stream {
+                                if !piece.is_empty() {
+                                    let _ = stream_tx.send(piece.clone());
+                                }
+                            }
                             response.push_str(&piece);
-                            // Stream to stdout — single write, no flush per token
-                            print!("{}", piece);
+                            prev_tokens.push(best_id);
 
                             batch.clear();
                             batch
@@ -248,8 +291,6 @@ impl LlmEngine {
                             n_cur += 1;
                             generated_tokens += 1;
                         }
-                        // Flush once at the end of generation
-                        println!();
 
                         let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -539,20 +580,28 @@ except Exception as e:
     }
 
     pub fn infer(&self, prompt: &str) -> Result<LlmResponse> {
-        self.infer_with_format(prompt, false)
+        self.infer_with_options(prompt, false, None, None)
     }
 
     pub fn infer_json(&self, prompt: &str) -> Result<LlmResponse> {
-        self.infer_with_format(prompt, true)
+        self.infer_with_options(prompt, true, None, None)
     }
 
-    fn infer_with_format(&self, prompt: &str, json: bool) -> Result<LlmResponse> {
+    pub fn infer_with_options(
+        &self,
+        prompt: &str,
+        json: bool,
+        max_tokens: Option<usize>,
+        stream: Option<mpsc::Sender<String>>,
+    ) -> Result<LlmResponse> {
         match &self.backend {
             EngineBackend::Local { tx } => {
                 let (reply_tx, reply_rx) = mpsc::channel();
                 tx.send(LlmRequest {
                     prompt: prompt.to_string(),
                     json,
+                    max_tokens,
+                    stream,
                     reply: reply_tx,
                 })
                 .context("Failed to send prompt to LLM thread")?;
@@ -567,6 +616,8 @@ except Exception as e:
                 tx.send(LlmRequest {
                     prompt: prompt.to_string(),
                     json,
+                    max_tokens,
+                    stream,
                     reply: reply_tx,
                 })
                 .context("Failed to send prompt to MLX daemon thread")?;

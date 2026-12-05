@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bridge_dir=$(dirname "$script_dir")
+app_path=${1:-/private/tmp/ALGOm.app}
+if [ -e "$app_path" ]; then
+  printf 'Output already exists: %s\nChoose a different output path.\n' "$app_path" >&2
+  exit 1
+fi
+cargo build --release --manifest-path "$bridge_dir/Cargo.toml"
+mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
+cat > "$app_path/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleExecutable</key><string>ALGOm</string>
+<key>CFBundleIconFile</key><string>ALGOm</string>
+<key>CFBundleIdentifier</key><string>in.algoskills.algom.experimental</string>
+<key>CFBundleName</key><string>ALGO(m)</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+</dict></plist>
+PLIST
+cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
+cp "$cargo_target/release/algo-nanos-bridge" "$app_path/Contents/Resources/algo-nanos-bridge"
+cp "$bridge_dir/assets/ALGOm.icns" "$app_path/Contents/Resources/ALGOm.icns"
+clang -fno-modules -fobjc-arc -Wno-deprecated-declarations -framework Cocoa "$script_dir/ALGOm.m" -o "$app_path/Contents/MacOS/ALGOm"
+codesign --force --deep --sign - "$app_path" >/dev/null
+printf 'Built %s\n' "$app_path"
