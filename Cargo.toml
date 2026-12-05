@@ -32,6 +32,9 @@ rayon = "1.9"
 
 [features]
 gpu-cuda = ["llama-cpp-2/cuda"]
+gpu-vulkan = ["llama-cpp-2/vulkan"]
+dynamic-backends = ["llama-cpp-2/dynamic-backends"]
+portable-desktop = ["gpu-vulkan", "dynamic-backends"]
 
 [profile.release]
 opt-level = 3

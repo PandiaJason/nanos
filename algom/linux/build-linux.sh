@@ -15,13 +15,33 @@ if ! pkg-config --exists gtk+-3.0 libcurl; then
   exit 1
 fi
 
-cargo build --release --manifest-path "$bridge_dir/Cargo.toml"
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN"
+cargo build --release --manifest-path "$bridge_dir/Cargo.toml" --features portable-desktop
 cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
 
 mkdir -p "$out_dir"
 cp "$cargo_target/release/algo-nanos-bridge" "$out_dir/algo-nanos-bridge"
 cp "$bridge_dir/assets/ALGOm.png" "$out_dir/ALGOm.png"
 chmod 755 "$out_dir/algo-nanos-bridge"
+
+# Copy shared llama/ggml libraries (including .so.0 symlinks) and dynamic CPU/Vulkan backends
+for lib in "$cargo_target"/release/*.so*; do
+  if [ -e "$lib" ]; then
+    cp -a "$lib" "$out_dir/"
+  fi
+done
+llama_out=$(ls -td "$cargo_target"/release/build/llama-cpp-sys-2-*/out 2>/dev/null | head -n 1 || true)
+if [ -n "$llama_out" ]; then
+  for sub in lib backends; do
+    if [ -d "$llama_out/$sub" ]; then
+      for lib in "$llama_out/$sub"/*.so*; do
+        if [ -e "$lib" ]; then
+          cp -a "$lib" "$out_dir/"
+        fi
+      done
+    fi
+  done
+fi
 
 cc -O2 -Wall -Wextra \
   "$script_dir/ALGOm.c" \

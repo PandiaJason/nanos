@@ -12,7 +12,7 @@ if (Test-Path $OutDir) {
   throw "Output already exists: $OutDir. Choose a different output path."
 }
 
-cargo build --release --manifest-path (Join-Path $bridgeDir "Cargo.toml")
+cargo build --release --manifest-path (Join-Path $bridgeDir "Cargo.toml") --features portable-desktop
 $cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $bridgeDir "target" }
 $bridgeExe = Join-Path $cargoTarget "release\algo-nanos-bridge.exe"
 if (-not (Test-Path $bridgeExe)) {
@@ -21,6 +21,26 @@ if (-not (Test-Path $bridgeExe)) {
 
 New-Item -ItemType Directory -Path $OutDir | Out-Null
 Copy-Item $bridgeExe (Join-Path $OutDir "algo-nanos-bridge.exe")
+
+# Copy shared llama/ggml DLLs and dynamic CPU-variant / Vulkan backend DLLs
+Get-ChildItem -Path (Join-Path $cargoTarget "release") -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+  Copy-Item $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
+}
+$llamaOut = Get-ChildItem -Path (Join-Path $cargoTarget "release\build") -Filter "llama-cpp-sys-2-*" -Directory -ErrorAction SilentlyContinue |
+  ForEach-Object { Join-Path $_.FullName "out" } |
+  Where-Object { Test-Path $_ } |
+  Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending |
+  Select-Object -First 1
+if ($llamaOut) {
+  foreach ($sub in @("bin", "backends")) {
+    $subDir = Join-Path $llamaOut $sub
+    if (Test-Path $subDir) {
+      Get-ChildItem -Path $subDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
+      }
+    }
+  }
+}
 
 $srcC = Join-Path $scriptDir "ALGOm.c"
 $srcRc = Join-Path $scriptDir "ALGOm.rc"

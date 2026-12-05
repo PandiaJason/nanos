@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use llama_cpp_2::LlamaBackendDeviceType;
 use llama_cpp_2::context::params::KvCacheType;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::LlamaModel;
@@ -62,62 +63,98 @@ impl LlmEngine {
                 let (tx, rx) = mpsc::channel::<LlmRequest>();
 
                 let path = model_path.clone();
-                let is_cpu = provider == "nanos-cpu" || provider == "local-cpu";
-                let is_hybrid = provider == "nanos-hybrid" || provider == "local-hybrid";
+                let provider_name = provider.to_string();
                 info!(
                     "Spawning dedicated LLM background thread for GGUF model: {}...",
                     path
                 );
                 thread::spawn(move || {
+                    load_runtime_backends();
                     let backend = LlamaBackend::init().expect("Failed to initialize llama backend");
 
-                    // Detect platform GPU capability and offload all layers if available
-                    let gpu_layers: u32 = if is_cpu {
-                        info!("nanos-cpu provider specified — running on CPU (0 layers offloaded)");
-                        0
-                    } else if is_hybrid {
-                        info!("nanos-hybrid provider specified — running on both Metal and CPU (12 layers offloaded)");
-                        12
-                    } else if cfg!(target_os = "macos") {
-                        info!("Detected macOS — enabling Metal GPU offload (all layers)");
-                        99 // Offload all transformer layers to Apple Metal
-                    } else if cfg!(target_os = "linux") {
-                        info!("Detected Linux — attempting CUDA GPU offload (all layers)");
-                        99 // Offload all layers to CUDA (falls back to CPU if no GPU)
-                    } else {
-                        info!("No GPU acceleration available — running on CPU only");
-                        0
-                    };
+                    let discovered_devices: Vec<BackendDeviceSummary> =
+                        llama_cpp_2::list_llama_ggml_backend_devices()
+                            .into_iter()
+                            .map(|d| BackendDeviceSummary {
+                                index: d.index,
+                                name: d.name,
+                                description: d.description,
+                                backend: d.backend,
+                                memory_total: d.memory_total,
+                                device_type: d.device_type,
+                            })
+                            .collect();
+                    for dev in &discovered_devices {
+                        info!(
+                            "Backend device [{}]: {} ({}, {:?}, {} MiB)",
+                            dev.index,
+                            dev.description,
+                            dev.backend,
+                            dev.device_type,
+                            dev.memory_total / (1024 * 1024)
+                        );
+                    }
 
-                    let model_params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
+                    let env_gpu_layers = std::env::var("NANOS_GPU_LAYERS")
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok());
+                    let target = select_execution_target(
+                        &provider_name,
+                        env_gpu_layers,
+                        cfg!(target_os = "macos"),
+                        &discovered_devices,
+                    );
+                    let gpu_layers = target.gpu_layers;
+
+                    let mut model_params =
+                        LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
+                    if gpu_layers > 0 {
+                        if let Some(ref device_indices) = target.device_indices {
+                            model_params = model_params
+                                .with_devices(device_indices)
+                                .unwrap_or_else(|_| {
+                                    LlamaModelParams::default().with_n_gpu_layers(gpu_layers)
+                                });
+                        }
+                    }
                     let model = LlamaModel::load_from_file(&backend, &path, &model_params)
                         .expect("Failed to load model in background thread");
 
                     info!(
-                        "Background thread: Model loaded with {} GPU layers offloaded.",
-                        gpu_layers
+                        "Background thread: Model loaded on {} ({} GPU layers offloaded).",
+                        target.summary, gpu_layers
                     );
 
                     // ── OPTIMIZATION: Create context ONCE and reuse across requests ──
-                    // This avoids per-request Metal pipeline compilation (~25ms),
-                    // compute buffer allocation (298 MiB), and graph reservation.
-                    let default_threads = if gpu_layers > 0 { 2 } else { 4 };
-                    let n_cpu_threads = std::env::var("NANOS_THREADS")
+                    let logical_cpus = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4);
+                    let env_threads = std::env::var("NANOS_THREADS")
                         .ok()
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .unwrap_or(default_threads);
+                        .and_then(|s| s.parse::<i32>().ok());
+                    let (n_cpu_threads, n_cpu_threads_batch) =
+                        select_cpu_threads(gpu_layers, logical_cpus, env_threads);
+                    let batch_cap: u32 = if gpu_layers > 0 {
+                        context_window.min(2048)
+                    } else {
+                        context_window.min(512)
+                    };
+
                     let mut ctx_params =
                         llama_cpp_2::context::params::LlamaContextParams::default();
                     if let Some(nz) = core::num::NonZeroU32::new(context_window) {
                         ctx_params = ctx_params.with_n_ctx(Some(nz));
-                        ctx_params = ctx_params.with_n_batch(context_window);
+                        ctx_params = ctx_params.with_n_batch(batch_cap);
+                        ctx_params = ctx_params.with_n_ubatch(batch_cap.min(512));
                     }
-                    // Force flash attention ON (not auto) for maximum Metal throughput
-                    // LLAMA_FLASH_ATTN_TYPE_ENABLED = 1
-                    ctx_params = ctx_params.with_flash_attention_policy(1);
-                    // Optimal CPU threading for Apple Silicon
+                    // Force Flash Attention on GPU/Metal; leave disabled on CPU so ggml uses standard fast CPU kernels.
+                    if gpu_layers > 0 {
+                        ctx_params = ctx_params.with_flash_attention_policy(1);
+                    } else {
+                        ctx_params = ctx_params.with_flash_attention_policy(0);
+                    }
                     ctx_params = ctx_params.with_n_threads(n_cpu_threads);
-                    ctx_params = ctx_params.with_n_threads_batch(n_cpu_threads);
+                    ctx_params = ctx_params.with_n_threads_batch(n_cpu_threads_batch);
                     // Disable internal perf timing collection to reduce overhead
                     ctx_params = ctx_params.with_no_perf(true);
                     // Keep KV cache as F16 — quantization overhead hurts small models
@@ -130,12 +167,16 @@ impl LlmEngine {
 
                     // Pre-allocate batch for reuse
                     let mut batch =
-                        llama_cpp_2::llama_batch::LlamaBatch::new(context_window as usize, 1);
+                        llama_cpp_2::llama_batch::LlamaBatch::new(batch_cap as usize, 1);
                     let mut prev_tokens: Vec<llama_cpp_2::token::LlamaToken> = Vec::new();
 
                     info!(
-                        "Background thread: Persistent context created (threads={}, flash_attn=forced, kv=F16).",
-                        n_cpu_threads
+                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn={}, kv=F16).",
+                        context_window,
+                        batch_cap,
+                        n_cpu_threads,
+                        n_cpu_threads_batch,
+                        if gpu_layers > 0 { "enabled" } else { "cpu-standard" }
                     );
 
                     for req in rx {
@@ -183,21 +224,24 @@ impl LlmEngine {
                             0
                         };
 
-                        // ── OPTIMIZATION: Reuse batch, just clear it ──
-                        batch.clear();
-
-                        let suffix = &tokens[start_pos..];
-                        let last_index = suffix.len() - 1;
-                        for (offset, token) in suffix.iter().enumerate() {
-                            let pos = (start_pos + offset) as i32;
-                            let is_last = offset == last_index;
-                            batch
-                                .add(*token, pos, &[0], is_last)
-                                .expect("Failed to add token to batch");
-                        }
-
                         let prompt_start = std::time::Instant::now();
-                        ctx.decode(&mut batch).expect("Failed to decode prompt batch");
+                        let suffix = &tokens[start_pos..];
+                        let chunk_size = batch_cap as usize;
+                        let total_chunks = suffix.chunks(chunk_size).len();
+                        for (chunk_idx, chunk) in suffix.chunks(chunk_size).enumerate() {
+                            batch.clear();
+                            let chunk_start = start_pos + chunk_idx * chunk_size;
+                            let is_final_chunk = chunk_idx + 1 == total_chunks;
+                            let last_in_chunk = chunk.len() - 1;
+                            for (offset, token) in chunk.iter().enumerate() {
+                                let pos = (chunk_start + offset) as i32;
+                                let is_last = is_final_chunk && offset == last_in_chunk;
+                                batch
+                                    .add(*token, pos, &[0], is_last)
+                                    .expect("Failed to add token to batch");
+                            }
+                            ctx.decode(&mut batch).expect("Failed to decode prompt batch");
+                        }
                         let prompt_eval_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;
 
                         prev_tokens.clear();
@@ -860,13 +904,145 @@ fn argmax(slice: &[f32]) -> usize {
     best_idx
 }
 
+const MIN_DEDICATED_GPU_MIB: usize = 1024;
+const FULL_OFFLOAD_GPU_MIB: usize = 1800;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackendDeviceSummary {
+    index: usize,
+    name: String,
+    description: String,
+    backend: String,
+    memory_total: usize,
+    device_type: LlamaBackendDeviceType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecutionTarget {
+    gpu_layers: u32,
+    device_indices: Option<Vec<usize>>,
+    summary: String,
+}
+
+fn load_runtime_backends() {
+    #[cfg(feature = "dynamic-backends")]
+    {
+        static LOAD_ONCE: std::sync::Once = std::sync::Once::new();
+        LOAD_ONCE.call_once(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    llama_cpp_2::llama_backend::load_backends_from_path(dir);
+                }
+            }
+            llama_cpp_2::llama_backend::load_backends();
+        });
+    }
+}
+
+fn select_execution_target(
+    provider: &str,
+    env_gpu_layers: Option<u32>,
+    is_macos: bool,
+    devices: &[BackendDeviceSummary],
+) -> ExecutionTarget {
+    let is_cpu = provider == "nanos-cpu" || provider == "local-cpu";
+    let is_hybrid = provider == "nanos-hybrid" || provider == "local-hybrid";
+    if is_cpu || env_gpu_layers == Some(0) {
+        return ExecutionTarget {
+            gpu_layers: 0,
+            device_indices: None,
+            summary: "CPU (forced)".to_string(),
+        };
+    }
+    if is_hybrid && is_macos {
+        return ExecutionTarget {
+            gpu_layers: env_gpu_layers.unwrap_or(12),
+            device_indices: None,
+            summary: "Apple Metal (hybrid)".to_string(),
+        };
+    }
+    if is_macos {
+        return ExecutionTarget {
+            gpu_layers: env_gpu_layers.unwrap_or(99),
+            device_indices: None,
+            summary: "Apple Metal".to_string(),
+        };
+    }
+
+    let min_bytes = MIN_DEDICATED_GPU_MIB * 1024 * 1024;
+    let full_bytes = FULL_OFFLOAD_GPU_MIB * 1024 * 1024;
+    if let Some(dev) = devices
+        .iter()
+        .filter(|d| d.device_type == LlamaBackendDeviceType::Gpu && d.memory_total >= min_bytes)
+        .max_by_key(|d| {
+            let backend_rank = if d.backend.eq_ignore_ascii_case("CUDA") {
+                2u8
+            } else if d.backend.eq_ignore_ascii_case("Vulkan") {
+                1u8
+            } else {
+                0u8
+            };
+            (backend_rank, d.memory_total)
+        })
+    {
+        let auto_layers = if dev.memory_total >= full_bytes { 99 } else { 14 };
+        let gpu_layers = env_gpu_layers.unwrap_or(auto_layers);
+        let label = if dev.description.trim().is_empty() {
+            dev.name.as_str()
+        } else {
+            dev.description.as_str()
+        };
+        return ExecutionTarget {
+            gpu_layers,
+            device_indices: Some(vec![dev.index]),
+            summary: format!(
+                "{} ({}, {} MiB)",
+                label,
+                dev.backend,
+                dev.memory_total / (1024 * 1024)
+            ),
+        };
+    }
+
+    ExecutionTarget {
+        gpu_layers: 0,
+        device_indices: None,
+        summary: "CPU (no qualifying dedicated GPU)".to_string(),
+    }
+}
+
+fn select_cpu_threads(
+    gpu_layers: u32,
+    logical_cpus: usize,
+    env_threads: Option<i32>,
+) -> (i32, i32) {
+    if let Some(forced) = env_threads {
+        let clamped = forced.max(1);
+        return (clamped, clamped);
+    }
+    if gpu_layers > 0 {
+        return (2, 2);
+    }
+    let logical = (logical_cpus.max(1)) as i32;
+    let decode = if logical <= 4 {
+        logical
+    } else {
+        (logical / 2).clamp(4, 8)
+    };
+    let batch = logical.clamp(2, 8);
+    (decode, batch)
+}
+
 fn remaining_generation_capacity(context_size: usize, prompt_size: usize) -> usize {
     context_size.saturating_sub(prompt_size)
 }
 
 #[cfg(test)]
 mod generation_budget_tests {
-    use super::remaining_generation_capacity;
+    use super::{
+        BackendDeviceSummary, LlamaBackendDeviceType, remaining_generation_capacity,
+        select_cpu_threads, select_execution_target,
+    };
 
     #[test]
     fn generation_uses_all_remaining_context() {
@@ -874,6 +1050,71 @@ mod generation_budget_tests {
         assert_eq!(remaining_generation_capacity(8192, 8191), 1);
         assert_eq!(remaining_generation_capacity(8192, 8192), 0);
         assert_eq!(remaining_generation_capacity(8192, 9000), 0);
+    }
+
+    #[test]
+    fn skips_small_igpu_and_selects_dedicated_gpu_when_present() {
+        let igpu_only = vec![BackendDeviceSummary {
+            index: 0,
+            name: "Vulkan0".to_string(),
+            description: "Intel(R) UHD Graphics".to_string(),
+            backend: "Vulkan".to_string(),
+            memory_total: 128 * 1024 * 1024,
+            device_type: LlamaBackendDeviceType::IntegratedGpu,
+        }];
+        let cpu_target = select_execution_target("nanos-llama", None, false, &igpu_only);
+        assert_eq!(cpu_target.gpu_layers, 0);
+        assert_eq!(cpu_target.device_indices, None);
+
+        let dual_gpu = vec![
+            igpu_only[0].clone(),
+            BackendDeviceSummary {
+                index: 1,
+                name: "Vulkan1".to_string(),
+                description: "NVIDIA GeForce RTX 3050".to_string(),
+                backend: "Vulkan".to_string(),
+                memory_total: 4096 * 1024 * 1024,
+                device_type: LlamaBackendDeviceType::Gpu,
+            },
+        ];
+        let gpu_target = select_execution_target("nanos-llama", None, false, &dual_gpu);
+        assert_eq!(gpu_target.gpu_layers, 99);
+        assert_eq!(gpu_target.device_indices, Some(vec![1]));
+    }
+
+    #[test]
+    fn prefers_cuda_over_vulkan_on_same_system() {
+        let devices = vec![
+            BackendDeviceSummary {
+                index: 0,
+                name: "Vulkan0".to_string(),
+                description: "NVIDIA RTX 4060".to_string(),
+                backend: "Vulkan".to_string(),
+                memory_total: 8192 * 1024 * 1024,
+                device_type: LlamaBackendDeviceType::Gpu,
+            },
+            BackendDeviceSummary {
+                index: 1,
+                name: "CUDA0".to_string(),
+                description: "NVIDIA RTX 4060".to_string(),
+                backend: "CUDA".to_string(),
+                memory_total: 8192 * 1024 * 1024,
+                device_type: LlamaBackendDeviceType::Gpu,
+            },
+        ];
+        let target = select_execution_target("nanos-llama", None, false, &devices);
+        assert_eq!(target.device_indices, Some(vec![1]));
+        assert_eq!(target.gpu_layers, 99);
+    }
+
+    #[test]
+    fn cpu_threads_scale_sensibly_without_starving_linux_or_windows() {
+        assert_eq!(select_cpu_threads(0, 4, None), (4, 4));
+        assert_eq!(select_cpu_threads(0, 8, None), (4, 8));
+        assert_eq!(select_cpu_threads(0, 12, None), (6, 8));
+        assert_eq!(select_cpu_threads(0, 16, None), (8, 8));
+        assert_eq!(select_cpu_threads(99, 12, None), (2, 2));
+        assert_eq!(select_cpu_threads(0, 12, Some(5)), (5, 5));
     }
 }
 

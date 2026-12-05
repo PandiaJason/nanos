@@ -21,7 +21,10 @@ use tokio::sync::{Semaphore, mpsc};
 use tower_http::cors::CorsLayer;
 
 const MODEL: &str = "qwen2.5-coder:1.5b";
+#[cfg(target_os = "macos")]
 const CONTEXT_WINDOW: u32 = 16384;
+#[cfg(not(target_os = "macos"))]
+const CONTEXT_WINDOW: u32 = 8192;
 struct AppState {
     engine: LlmEngine,
     slot: Arc<Semaphore>,
