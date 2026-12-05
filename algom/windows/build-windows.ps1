@@ -27,23 +27,25 @@ New-Item -ItemType Directory -Path $OutDir | Out-Null
 Copy-Item $bridgeExe (Join-Path $OutDir "algo-nanos-bridge.exe")
 
 # Copy shared llama/ggml DLLs and dynamic CPU-variant / Vulkan backend DLLs
-Get-ChildItem -Path (Join-Path $cargoTarget "release") -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
-  Copy-Item $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
+foreach ($dllDir in @((Join-Path $cargoTarget "release"), (Join-Path $cargoTarget "release\build"))) {
+  Get-ChildItem -Path $dllDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
+  }
 }
-$llamaOut = Get-ChildItem -Path (Join-Path $cargoTarget "release\build") -Directory -Recurse -Filter "out" -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -like "*llama-cpp-sys-2*" } |
-  Sort-Object LastWriteTimeUtc -Descending |
-  Select-Object -First 1 |
-  ForEach-Object { $_.FullName }
-if ($llamaOut) {
-  foreach ($sub in @("bin", "backends")) {
-    $subDir = Join-Path $llamaOut $sub
+$llamaOuts = Get-ChildItem -Path (Join-Path $cargoTarget "release\build") -Directory -Recurse -Filter "out" -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -like "*llama-cpp-sys-2*" }
+foreach ($outEntry in $llamaOuts) {
+  foreach ($sub in @("bin", "lib", "backends")) {
+    $subDir = Join-Path $outEntry.FullName $sub
     if (Test-Path $subDir) {
       Get-ChildItem -Path $subDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
       }
     }
   }
+}
+if (-not (Test-Path (Join-Path $OutDir "ggml-vulkan.dll")) -or -not (Get-ChildItem -Path $OutDir -Filter "ggml-cpu-*.dll" -File | Select-Object -First 1)) {
+  throw "Expected dynamic CPU/Vulkan backend DLLs were not copied into $OutDir"
 }
 
 $srcC = Join-Path $scriptDir "ALGOm.c"

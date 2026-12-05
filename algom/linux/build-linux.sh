@@ -28,14 +28,15 @@ cp "$bridge_dir/assets/ALGOm.png" "$out_dir/ALGOm.png"
 chmod 755 "$out_dir/algo-nanos-bridge"
 
 # Copy shared llama/ggml libraries (including .so.0 symlinks) and dynamic CPU/Vulkan backends
-for lib in "$cargo_target"/release/*.so*; do
-  if [ -e "$lib" ]; then
-    cp -a "$lib" "$out_dir/"
-  fi
+for dir in "$cargo_target/release" "$cargo_target/release/build"; do
+  for lib in "$dir"/*.so*; do
+    if [ -e "$lib" ]; then
+      cp -a "$lib" "$out_dir/"
+    fi
+  done
 done
-llama_out=$(find "$cargo_target/release/build" -maxdepth 4 -type d -path "*llama-cpp-sys-2*/out" 2>/dev/null | head -n 1 || true)
-if [ -n "$llama_out" ]; then
-  for sub in lib backends; do
+for llama_out in $(find "$cargo_target/release/build" -maxdepth 4 -type d -path "*llama-cpp-sys-2*" -name out 2>/dev/null); do
+  for sub in lib lib64 backends; do
     if [ -d "$llama_out/$sub" ]; then
       for lib in "$llama_out/$sub"/*.so*; do
         if [ -e "$lib" ]; then
@@ -44,6 +45,10 @@ if [ -n "$llama_out" ]; then
       done
     fi
   done
+done
+if [ ! -e "$out_dir/libggml-vulkan.so" ] || [ ! -e "$out_dir/libggml-cpu-haswell.so" ]; then
+  printf 'Expected dynamic CPU/Vulkan backend libraries were not copied into %s\n' "$out_dir" >&2
+  exit 1
 fi
 
 cc -O2 -Wall -Wextra \
