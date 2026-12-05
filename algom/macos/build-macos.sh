@@ -7,6 +7,14 @@ if [ -e "$app_path" ]; then
   printf 'Output already exists: %s\nChoose a different output path.\n' "$app_path" >&2
   exit 1
 fi
+export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
+if [ -z "${SDKROOT:-}" ] && command -v xcrun >/dev/null 2>&1; then
+  SDKROOT=$(xcrun --show-sdk-path)
+  export SDKROOT
+fi
+if [ -n "${SDKROOT:-}" ] && [ -z "${CMAKE_OSX_SYSROOT:-}" ]; then
+  export CMAKE_OSX_SYSROOT="$SDKROOT"
+fi
 cargo build --release --manifest-path "$bridge_dir/Cargo.toml"
 mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 cat > "$app_path/Contents/Info.plist" <<'PLIST'

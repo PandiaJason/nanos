@@ -27,10 +27,15 @@ jobs:
           xcode-select -p
           sudo xcodebuild -runFirstLaunch
           xcodebuild -downloadComponent MetalToolchain
+          xcrun --show-sdk-path
           cmake --version
           clang --version
       - name: Build algo-nanos-bridge (macOS)
-        run: cargo build --release --manifest-path algom/Cargo.toml
+        run: |
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          export CMAKE_OSX_SYSROOT="$SDKROOT"
+          cargo build --release --manifest-path algom/Cargo.toml
       - name: Package ALGOm.app bundle
         run: |
           rm -rf algom/macos/dist/ALGOm.app
@@ -86,18 +91,17 @@ jobs:
 
   publish-release:
     needs: [build-macos, build-linux, build-windows]
+    if: ${{ !cancelled() && (needs.build-macos.result == 'success' || needs.build-linux.result == 'success' || needs.build-windows.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          merge-multiple: true
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: ALGO(m) Desktop Runner (${{ github.event.inputs.tag || github.ref_name }})
-          files: |
-            artifacts/ALGOm-macos-arm64/ALGOm-macos-arm64.zip
-            artifacts/ALGOm-linux-x86_64/ALGOm-linux-x86_64.tar.gz
-            artifacts/ALGOm-windows-x86_64/ALGOm-windows-x86_64.zip
+          files: artifacts/ALGOm-*
