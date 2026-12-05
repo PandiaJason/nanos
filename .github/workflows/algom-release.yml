@@ -22,9 +22,11 @@ jobs:
         uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Check Xcode and CMake tools
+      - name: Check Xcode and download Metal Toolchain
         run: |
           xcode-select -p
+          sudo xcodebuild -runFirstLaunch
+          xcodebuild -downloadComponent MetalToolchain
           cmake --version
           clang --version
       - name: Build algo-nanos-bridge (macOS)
