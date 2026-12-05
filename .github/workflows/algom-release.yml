@@ -24,7 +24,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build macOS ALGOm.app
         run: |
-          sh algom/macos/build-macos.sh
+          rm -rf algom/macos/dist/ALGOm.app
+          mkdir -p algom/macos/dist
+          sh algom/macos/build-macos.sh algom/macos/dist/ALGOm.app
           ditto -c -k --sequesterRsrc --keepParent algom/macos/dist/ALGOm.app ALGOm-macos-arm64.zip
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
