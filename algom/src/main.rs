@@ -8,14 +8,21 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::stream;
-use nanos::{llm::LlmEngine, manifest::ModelConfig};
+use nanos::{
+    llm::{LlmEngine, LlmInferenceOptions},
+    manifest::ModelConfig,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     convert::Infallible,
     env,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc as std_mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    },
 };
 use tokio::sync::{Semaphore, mpsc};
 use tower_http::cors::CorsLayer;
@@ -38,20 +45,57 @@ struct Message {
 #[derive(Deserialize, Default)]
 struct ChatOptions {
     num_predict: Option<i64>,
+    temperature: Option<f32>,
+    repeat_penalty: Option<f32>,
+    reset_context: Option<bool>,
 }
 #[derive(Deserialize)]
 struct Chat {
     model: String,
+    #[serde(default)]
     messages: Vec<Message>,
     #[serde(default)]
     stream: bool,
     format: Option<serde_json::Value>,
+    keep_alive: Option<serde_json::Value>,
     options: Option<ChatOptions>,
+}
+
+struct CancelDropGuard(Arc<AtomicBool>);
+impl Drop for CancelDropGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn is_unload_keep_alive(val: &Option<serde_json::Value>) -> bool {
+    match val {
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v <= 0.0),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed == "0" || trimmed == "0s" || trimmed == "0m"
+        }
+        _ => false,
+    }
 }
 
 async fn tags() -> Json<serde_json::Value> {
     Json(json!({"models": [{"name": MODEL}]}))
 }
+
+async fn reset_context(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(permit) = state.slot.clone().acquire_owned().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
+    };
+    let engine = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _ = engine.engine.reset_kv_cache();
+    })
+    .await;
+    Json(json!({"model": MODEL, "done": true, "done_reason": "unload", "status": "cleared"})).into_response()
+}
+
 async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Response {
     if body.model != MODEL
         || body.messages.len() > 100
@@ -60,6 +104,24 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         })
     {
         return (StatusCode::BAD_REQUEST, "Invalid model or messages").into_response();
+    }
+    if is_unload_keep_alive(&body.keep_alive) || body.messages.is_empty() {
+        let Ok(permit) = state.slot.clone().acquire_owned().await else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
+        };
+        let engine = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = engine.engine.reset_kv_cache();
+        })
+        .await;
+        return Json(json!({
+            "model": MODEL,
+            "message": {"role": "assistant", "content": ""},
+            "done": true,
+            "done_reason": "unload"
+        }))
+        .into_response();
     }
     let Ok(waiting) = state.waiting.clone().try_acquire_owned() else {
         return (StatusCode::TOO_MANY_REQUESTS, "Model is busy").into_response();
@@ -87,6 +149,17 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         .and_then(|o| o.num_predict)
         .filter(|&n| n > 0)
         .map(|n| n as usize);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let infer_options = LlmInferenceOptions {
+        temperature: body.options.as_ref().and_then(|o| o.temperature),
+        repeat_penalty: body.options.as_ref().and_then(|o| o.repeat_penalty),
+        clear_kv: body
+            .options
+            .as_ref()
+            .and_then(|o| o.reset_context)
+            .unwrap_or(false),
+        cancel: Some(cancel_flag.clone()),
+    };
 
     if body.stream && !structured {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
@@ -105,10 +178,16 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         });
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let res = engine.engine.infer_with_options(&prompt, false, max_tokens, Some(std_tx));
+            let res = engine.engine.infer_with_params(
+                &prompt,
+                false,
+                max_tokens,
+                infer_options,
+                Some(std_tx),
+            );
             let _ = forward_handle.join();
             match res {
-                Ok(reply) if reply.stop_reason != "error" => {
+                Ok(reply) if reply.stop_reason != "error" && reply.stop_reason != "cancelled" => {
                     let done_line = format!(
                         "{}\n",
                         json!({"model": MODEL, "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": reply.stop_reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens})
@@ -124,10 +203,11 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
                 }
             }
         });
-        let body_stream = stream::unfold(rx, |mut rx| async move {
+        let stream_guard = CancelDropGuard(cancel_flag);
+        let body_stream = stream::unfold((rx, stream_guard), |(mut rx, guard)| async move {
             rx.recv()
                 .await
-                .map(|chunk| (Ok::<String, Infallible>(chunk), rx))
+                .map(|chunk| (Ok::<String, Infallible>(chunk), (rx, guard)))
         });
         return (
             [(header::CONTENT_TYPE, "application/x-ndjson")],
@@ -136,11 +216,12 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             .into_response();
     }
 
+    let _drop_cancel = CancelDropGuard(cancel_flag);
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         engine
             .engine
-            .infer_with_options(&prompt, structured, max_tokens, None)
+            .infer_with_params(&prompt, structured, max_tokens, infer_options, None)
     })
     .await;
     match result {
@@ -220,6 +301,8 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/tags", get(tags))
         .route("/api/chat", post(chat))
+        .route("/api/generate", post(reset_context))
+        .route("/api/reset", post(reset_context))
         .layer(cors)
         .layer(middleware::from_fn(allow_private_network))
         .with_state(Arc::new(AppState {
@@ -231,4 +314,22 @@ async fn main() -> anyhow::Result<()> {
     println!("Experimental nanos bridge listening on http://127.0.0.1:11435");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_unload_keep_alive;
+    use serde_json::json;
+
+    #[test]
+    fn recognizes_keep_alive_unload_signals() {
+        assert!(is_unload_keep_alive(&Some(json!(0))));
+        assert!(is_unload_keep_alive(&Some(json!(0.0))));
+        assert!(is_unload_keep_alive(&Some(json!("0"))));
+        assert!(is_unload_keep_alive(&Some(json!("0s"))));
+        assert!(is_unload_keep_alive(&Some(json!("0m"))));
+        assert!(!is_unload_keep_alive(&Some(json!("15m"))));
+        assert!(!is_unload_keep_alive(&Some(json!(5))));
+        assert!(!is_unload_keep_alive(&None));
+    }
 }

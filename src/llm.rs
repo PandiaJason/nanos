@@ -6,8 +6,17 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use tracing::info;
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
+
+#[derive(Clone, Default)]
+pub struct LlmInferenceOptions {
+    pub temperature: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub clear_kv: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
 
 pub struct LlmResponse {
     pub stop_reason: &'static str,
@@ -22,6 +31,7 @@ pub struct LlmRequest {
     pub prompt: String,
     pub json: bool,
     pub max_tokens: Option<usize>,
+    pub options: LlmInferenceOptions,
     pub stream: Option<mpsc::Sender<String>>,
     pub reply: mpsc::Sender<LlmResponse>,
 }
@@ -169,6 +179,9 @@ impl LlmEngine {
                     let mut batch =
                         llama_cpp_2::llama_batch::LlamaBatch::new(batch_cap as usize, 1);
                     let mut prev_tokens: Vec<llama_cpp_2::token::LlamaToken> = Vec::new();
+                    let mut last_was_json = false;
+                    let mut last_generation_aborted = false;
+                    let mut turns_since_full_reset: u32 = 0;
 
                     info!(
                         "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn={}, kv=F16).",
@@ -180,11 +193,69 @@ impl LlmEngine {
                     );
 
                     for req in rx {
+                        let is_cancelled = || {
+                            req.options
+                                .cancel
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        };
+
+                        // Explicit KV cache clear / unload request (keep_alive: 0 or reset): free KV state immediately.
+                        if req.options.clear_kv && req.prompt.is_empty() {
+                            ctx.clear_kv_cache();
+                            prev_tokens.clear();
+                            turns_since_full_reset = 0;
+                            last_was_json = false;
+                            last_generation_aborted = false;
+                            let _ = req.reply.send(LlmResponse {
+                                stop_reason: "unload",
+                                response: String::new(),
+                                prompt_tokens: 0,
+                                gen_tokens: 0,
+                                prompt_eval_ms: 0.0,
+                                gen_ms: 0.0,
+                            });
+                            continue;
+                        }
+
+                        if is_cancelled() {
+                            ctx.clear_kv_cache();
+                            prev_tokens.clear();
+                            turns_since_full_reset = 0;
+                            last_generation_aborted = true;
+                            let _ = req.reply.send(LlmResponse {
+                                stop_reason: "cancelled",
+                                response: String::new(),
+                                prompt_tokens: 0,
+                                gen_tokens: 0,
+                                prompt_eval_ms: 0.0,
+                                gen_ms: 0.0,
+                            });
+                            continue;
+                        }
+
                         info!("Background thread: LLM received native prompt from WASM queue.");
 
-                        let all_tokens = model
+                        let all_tokens = match model
                             .str_to_token(&req.prompt, llama_cpp_2::model::AddBos::Always)
-                            .expect("Failed to tokenize");
+                        {
+                            Ok(t) if !t.is_empty() => t,
+                            _ => {
+                                ctx.clear_kv_cache();
+                                prev_tokens.clear();
+                                turns_since_full_reset = 0;
+                                last_generation_aborted = true;
+                                let _ = req.reply.send(LlmResponse {
+                                    stop_reason: "error",
+                                    response: String::new(),
+                                    prompt_tokens: 0,
+                                    gen_tokens: 0,
+                                    prompt_eval_ms: 0.0,
+                                    gen_ms: 0.0,
+                                });
+                                continue;
+                            }
+                        };
 
                         // Use all available context for the prompt and generation.
                         // At least one position must remain for a generated token.
@@ -206,14 +277,23 @@ impl LlmEngine {
                             .map(|limit| limit.min(remaining_cap))
                             .unwrap_or(remaining_cap);
 
-                        // Reuse cached KV prefix when system/context tokens match the prior turn.
+                        // Guard against stale/poisoned KV state across aborts, mode switches, or drifted prompts.
                         let common_prefix = prev_tokens
                             .iter()
                             .zip(tokens.iter())
                             .take(tokens.len().saturating_sub(1))
                             .take_while(|(a, b)| a == b)
                             .count();
-                        let start_pos = if common_prefix > 0
+                        let reset_kv = should_reset_kv_cache(
+                            req.options.clear_kv,
+                            last_generation_aborted,
+                            last_was_json,
+                            req.json,
+                            common_prefix,
+                            tokens.len(),
+                            turns_since_full_reset,
+                        );
+                        let start_pos = if !reset_kv
                             && ctx
                                 .clear_kv_cache_seq(Some(0), Some(common_prefix as u32), None)
                                 .unwrap_or(false)
@@ -221,6 +301,8 @@ impl LlmEngine {
                             common_prefix
                         } else {
                             ctx.clear_kv_cache();
+                            prev_tokens.clear();
+                            turns_since_full_reset = 0;
                             0
                         };
 
@@ -228,7 +310,12 @@ impl LlmEngine {
                         let suffix = &tokens[start_pos..];
                         let chunk_size = batch_cap as usize;
                         let total_chunks = suffix.chunks(chunk_size).len();
+                        let mut eval_failed_or_cancelled = false;
                         for (chunk_idx, chunk) in suffix.chunks(chunk_size).enumerate() {
+                            if is_cancelled() {
+                                eval_failed_or_cancelled = true;
+                                break;
+                            }
                             batch.clear();
                             let chunk_start = start_pos + chunk_idx * chunk_size;
                             let is_final_chunk = chunk_idx + 1 == total_chunks;
@@ -236,46 +323,94 @@ impl LlmEngine {
                             for (offset, token) in chunk.iter().enumerate() {
                                 let pos = (chunk_start + offset) as i32;
                                 let is_last = is_final_chunk && offset == last_in_chunk;
-                                batch
-                                    .add(*token, pos, &[0], is_last)
-                                    .expect("Failed to add token to batch");
+                                if batch.add(*token, pos, &[0], is_last).is_err() {
+                                    eval_failed_or_cancelled = true;
+                                    break;
+                                }
                             }
-                            ctx.decode(&mut batch).expect("Failed to decode prompt batch");
+                            if eval_failed_or_cancelled || ctx.decode(&mut batch).is_err() {
+                                eval_failed_or_cancelled = true;
+                                break;
+                            }
                         }
                         let prompt_eval_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;
+
+                        if eval_failed_or_cancelled {
+                            let reason = if is_cancelled() { "cancelled" } else { "error" };
+                            ctx.clear_kv_cache();
+                            prev_tokens.clear();
+                            turns_since_full_reset = 0;
+                            last_generation_aborted = true;
+                            let _ = req.reply.send(LlmResponse {
+                                stop_reason: reason,
+                                response: String::new(),
+                                prompt_tokens: tokens.len() as u32,
+                                gen_tokens: 0,
+                                prompt_eval_ms,
+                                gen_ms: 0.0,
+                            });
+                            continue;
+                        }
 
                         prev_tokens.clear();
                         prev_tokens.extend_from_slice(tokens);
 
-                        let mut response = String::with_capacity(max_gen_tokens * 8);
+                        let mut response = String::with_capacity(max_gen_tokens.min(2048) * 8);
                         let mut n_cur = tokens.len() as i32;
                         let mut generated_tokens: usize = 0;
                         let gen_start = std::time::Instant::now();
                         let mut stop_reason = "length";
-                        let mut sampler = if req.json {
-                            let grammar = llama_cpp_2::sampling::LlamaSampler::grammar(&model, JSON_PROPOSAL_GRAMMAR, "root")
-                                .expect("Static JSON proposal grammar must be valid");
-                            Some(llama_cpp_2::sampling::LlamaSampler::chain_simple([
-                                grammar,
-                                llama_cpp_2::sampling::LlamaSampler::penalties(64, 1.06, 0.0, 0.0),
-                                llama_cpp_2::sampling::LlamaSampler::greedy(),
-                            ]))
+                        let temp = req.options.temperature.unwrap_or(0.0).clamp(0.0, 1.5);
+                        let default_rp = if req.json { 1.06 } else { 1.10 };
+                        let repeat_penalty = req
+                            .options
+                            .repeat_penalty
+                            .unwrap_or(default_rp)
+                            .clamp(1.0, 1.5);
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
+                            .unwrap_or(42);
+                        let mut sampler_chain = Vec::new();
+                        if req.json {
+                            let grammar = llama_cpp_2::sampling::LlamaSampler::grammar(
+                                &model,
+                                JSON_PROPOSAL_GRAMMAR,
+                                "root",
+                            )
+                            .expect("Static JSON proposal grammar must be valid");
+                            sampler_chain.push(grammar);
+                        }
+                        sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::penalties(
+                            if req.json { 64 } else { 128 },
+                            repeat_penalty,
+                            0.0,
+                            0.0,
+                        ));
+                        if temp > 0.01 {
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::top_k(40));
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::top_p(0.92, 1));
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::temp(temp));
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::dist(seed));
                         } else {
-                            Some(llama_cpp_2::sampling::LlamaSampler::chain_simple([
-                                llama_cpp_2::sampling::LlamaSampler::penalties(128, 1.10, 0.0, 0.0),
-                                llama_cpp_2::sampling::LlamaSampler::greedy(),
-                            ]))
-                        };
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::greedy());
+                        }
+                        let mut sampler = Some(llama_cpp_2::sampling::LlamaSampler::chain_simple(
+                            sampler_chain,
+                        ));
 
                         // ── GENERATION LOOP: Maximum throughput path ──
                         while generated_tokens < max_gen_tokens {
+                            if is_cancelled() {
+                                stop_reason = "cancelled";
+                                break;
+                            }
                             let logit_idx = batch.n_tokens() - 1;
                             let logits = ctx.get_logits_ith(logit_idx);
                             let best_id = match sampler.as_mut() {
                                 Some(sampler) => {
                                     if logits.first().is_some_and(|v| v.is_nan()) {
                                         info!("NaN logit detected — aborting generation");
-                                        prev_tokens.clear();
                                         stop_reason = "error";
                                         break;
                                     }
@@ -285,7 +420,6 @@ impl LlmEngine {
                                     let best_idx = argmax(logits);
                                     if logits[best_idx].is_nan() {
                                         info!("NaN logit detected — aborting generation");
-                                        prev_tokens.clear();
                                         stop_reason = "error";
                                         break;
                                     }
@@ -318,22 +452,35 @@ impl LlmEngine {
                                 }
                             };
                             if let Some(stream_tx) = &req.stream {
-                                if !piece.is_empty() {
-                                    let _ = stream_tx.send(piece.clone());
+                                if !piece.is_empty() && stream_tx.send(piece.clone()).is_err() {
+                                    stop_reason = "cancelled";
+                                    break;
                                 }
                             }
                             response.push_str(&piece);
                             prev_tokens.push(best_id);
 
                             batch.clear();
-                            batch
-                                .add(best_id, n_cur, &[0], true)
-                                .expect("Failed to add generated token");
-                            ctx.decode(&mut batch)
-                                .expect("Failed to decode generated token");
+                            if batch.add(best_id, n_cur, &[0], true).is_err()
+                                || ctx.decode(&mut batch).is_err()
+                            {
+                                stop_reason = "error";
+                                break;
+                            }
 
                             n_cur += 1;
                             generated_tokens += 1;
+                        }
+
+                        if stop_reason == "cancelled" || stop_reason == "error" {
+                            ctx.clear_kv_cache();
+                            prev_tokens.clear();
+                            turns_since_full_reset = 0;
+                            last_generation_aborted = true;
+                        } else {
+                            last_generation_aborted = false;
+                            last_was_json = req.json;
+                            turns_since_full_reset += 1;
                         }
 
                         let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
@@ -623,6 +770,26 @@ except Exception as e:
         }
     }
 
+    pub fn reset_kv_cache(&self) -> Result<()> {
+        if let EngineBackend::Local { tx } = &self.backend {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(LlmRequest {
+                prompt: String::new(),
+                json: false,
+                max_tokens: Some(0),
+                options: LlmInferenceOptions {
+                    clear_kv: true,
+                    ..LlmInferenceOptions::default()
+                },
+                stream: None,
+                reply: reply_tx,
+            })
+            .context("Failed to send KV cache reset request to LLM thread")?;
+            let _ = reply_rx.recv();
+        }
+        Ok(())
+    }
+
     pub fn infer(&self, prompt: &str) -> Result<LlmResponse> {
         self.infer_with_options(prompt, false, None, None)
     }
@@ -638,6 +805,17 @@ except Exception as e:
         max_tokens: Option<usize>,
         stream: Option<mpsc::Sender<String>>,
     ) -> Result<LlmResponse> {
+        self.infer_with_params(prompt, json, max_tokens, LlmInferenceOptions::default(), stream)
+    }
+
+    pub fn infer_with_params(
+        &self,
+        prompt: &str,
+        json: bool,
+        max_tokens: Option<usize>,
+        options: LlmInferenceOptions,
+        stream: Option<mpsc::Sender<String>>,
+    ) -> Result<LlmResponse> {
         match &self.backend {
             EngineBackend::Local { tx } => {
                 let (reply_tx, reply_rx) = mpsc::channel();
@@ -645,6 +823,7 @@ except Exception as e:
                     prompt: prompt.to_string(),
                     json,
                     max_tokens,
+                    options,
                     stream,
                     reply: reply_tx,
                 })
@@ -661,6 +840,7 @@ except Exception as e:
                     prompt: prompt.to_string(),
                     json,
                     max_tokens,
+                    options,
                     stream,
                     reply: reply_tx,
                 })
@@ -1037,11 +1217,28 @@ fn remaining_generation_capacity(context_size: usize, prompt_size: usize) -> usi
     context_size.saturating_sub(prompt_size)
 }
 
+fn should_reset_kv_cache(
+    force_clear: bool,
+    prev_aborted: bool,
+    prev_json: bool,
+    next_json: bool,
+    common_prefix: usize,
+    next_prompt_len: usize,
+    turns_since_reset: u32,
+) -> bool {
+    force_clear
+        || prev_aborted
+        || prev_json != next_json
+        || turns_since_reset >= 4
+        || common_prefix < 256
+        || common_prefix >= next_prompt_len
+}
+
 #[cfg(test)]
 mod generation_budget_tests {
     use super::{
         BackendDeviceSummary, LlamaBackendDeviceType, remaining_generation_capacity,
-        select_cpu_threads, select_execution_target,
+        select_cpu_threads, select_execution_target, should_reset_kv_cache,
     };
 
     #[test]
@@ -1115,6 +1312,18 @@ mod generation_budget_tests {
         assert_eq!(select_cpu_threads(0, 16, None), (8, 8));
         assert_eq!(select_cpu_threads(99, 12, None), (2, 2));
         assert_eq!(select_cpu_threads(0, 12, Some(5)), (5, 5));
+    }
+
+    #[test]
+    fn kv_cache_resets_on_abort_mode_switch_drift_or_turn_threshold() {
+        assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 0));
+        assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 3));
+        assert!(should_reset_kv_cache(true, false, false, false, 300, 500, 1));
+        assert!(should_reset_kv_cache(false, true, false, false, 300, 500, 1));
+        assert!(should_reset_kv_cache(false, false, false, true, 300, 500, 1));
+        assert!(should_reset_kv_cache(false, false, false, false, 120, 500, 1));
+        assert!(should_reset_kv_cache(false, false, false, false, 500, 500, 1));
+        assert!(should_reset_kv_cache(false, false, false, false, 300, 500, 4));
     }
 }
 
