@@ -416,7 +416,10 @@ fn resolve_context_window(is_macos: bool, env_ctx: Option<u32>, total_ram_mib: O
     if let Some(ctx) = env_ctx {
         return ctx.clamp(2048, 16384);
     }
-    if total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 6144) {
+    if total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 4608) {
+        return 3072;
+    }
+    if !is_macos && total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 8704) {
         return 4096;
     }
     if is_macos { 8192 } else { 6144 }
@@ -861,8 +864,9 @@ mod tests {
 
     #[test]
     fn adapts_context_window_for_low_ram_college_pcs() {
-        assert_eq!(resolve_context_window(false, None, Some(4096)), 4096);
-        assert_eq!(resolve_context_window(false, None, Some(8192)), 6144);
+        assert_eq!(resolve_context_window(false, None, Some(4096)), 3072);
+        assert_eq!(resolve_context_window(false, None, Some(8192)), 4096);
+        assert_eq!(resolve_context_window(false, None, Some(16384)), 6144);
         assert_eq!(resolve_context_window(false, None, None), 6144);
         assert_eq!(resolve_context_window(true, None, Some(16384)), 8192);
         assert_eq!(resolve_context_window(false, Some(3072), Some(4096)), 3072);

@@ -147,6 +147,8 @@ impl LlmEngine {
                         select_cpu_threads(gpu_layers, logical_cpus, env_threads);
                     let batch_cap: u32 = if gpu_layers > 0 {
                         context_window.min(2048)
+                    } else if logical_cpus <= 4 {
+                        context_window.min(256)
                     } else {
                         context_window.min(512)
                     };
