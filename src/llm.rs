@@ -1247,8 +1247,8 @@ fn should_reset_kv_cache(
     force_clear
         || prev_aborted
         || prev_json != next_json
-        || turns_since_reset >= 8
-        || common_prefix < 256
+        || turns_since_reset >= 24
+        || common_prefix < 48
         || common_prefix >= next_prompt_len
 }
 
@@ -1336,13 +1336,14 @@ mod generation_budget_tests {
     #[test]
     fn kv_cache_resets_on_abort_mode_switch_drift_or_turn_threshold() {
         assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 0));
-        assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 7));
+        assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 23));
         assert!(should_reset_kv_cache(true, false, false, false, 300, 500, 1));
         assert!(should_reset_kv_cache(false, true, false, false, 300, 500, 1));
         assert!(should_reset_kv_cache(false, false, false, true, 300, 500, 1));
-        assert!(should_reset_kv_cache(false, false, false, false, 120, 500, 1));
+        assert!(should_reset_kv_cache(false, false, false, false, 30, 500, 1));
+        assert!(!should_reset_kv_cache(false, false, false, false, 120, 500, 1));
         assert!(should_reset_kv_cache(false, false, false, false, 500, 500, 1));
-        assert!(should_reset_kv_cache(false, false, false, false, 300, 500, 8));
+        assert!(should_reset_kv_cache(false, false, false, false, 300, 500, 24));
     }
 }
 
