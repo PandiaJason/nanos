@@ -494,7 +494,8 @@ fn detect_total_ram_mib() -> Option<u64> {
             ull_avail_virtual: u64,
             ull_avail_extended_virtual: u64,
         }
-        extern "system" {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
             fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         }
         let mut status = MemoryStatusEx {
