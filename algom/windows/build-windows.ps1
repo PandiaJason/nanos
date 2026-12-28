@@ -29,12 +29,12 @@ $outExe = Join-Path $OutDir "ALGOm.exe"
 if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
   $resFile = Join-Path $OutDir "ALGOm.res"
   & rc.exe /nologo /fo $resFile $srcRc
-  & cl.exe /nologo /O2 /W3 $srcC $resFile /Fe:$outExe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib wininet.lib bcrypt.lib ws2_32.lib
+  & cl.exe /nologo /O2 /W3 $srcC $resFile /Fe:$outExe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib wininet.lib bcrypt.lib ws2_32.lib psapi.lib iphlpapi.lib
   Remove-Item $resFile -ErrorAction SilentlyContinue
 } elseif (Get-Command gcc.exe -ErrorAction SilentlyContinue) {
   $resObj = Join-Path $OutDir "ALGOm.res.o"
   & windres.exe $srcRc -O coff -o $resObj
-  & gcc.exe -O2 -Wall -Wextra -municode -mwindows $srcC $resObj -o $outExe -lcomctl32 -lwininet -lbcrypt -lws2_32
+  & gcc.exe -O2 -Wall -Wextra -municode -mwindows $srcC $resObj -o $outExe -lcomctl32 -lwininet -lbcrypt -lws2_32 -lpsapi -liphlpapi
   Remove-Item $resObj -ErrorAction SilentlyContinue
 } else {
   throw "Neither MSVC (cl.exe + rc.exe) nor MinGW (gcc.exe + windres.exe) was found on PATH."
