@@ -355,8 +355,8 @@ static void on_child_exit(GPid pid, gint status, gpointer data) {
     ctrl->stopping_server = false;
     set_status(
         ctrl,
-        expected ? "nanos stopped" : "nanos stopped unexpectedly",
-        "The local server is off."
+        expected ? "ALGO(m) stopped" : "ALGO(m) stopped unexpectedly",
+        "Click Start ALGO(m) whenever you are ready to continue."
     );
     update_buttons(ctrl);
 }
@@ -366,12 +366,12 @@ static void on_start_clicked(GtkButton *btn, gpointer data) {
     AlgoController *ctrl = (AlgoController *)data;
     if (!ctrl->model_ready || ctrl->server_pid > 0) return;
     if (port_11435_in_use()) {
-        set_status(ctrl, "Port 11435 is already in use", "Stop the other local service before starting nanos.");
+        set_status(ctrl, "ALGO(m) is already running", "Another local instance is active on port 11435.");
         return;
     }
     char bin_path[1200];
     if (!find_bridge_binary(bin_path, sizeof(bin_path))) {
-        set_status(ctrl, "Could not start nanos", "Missing algo-nanos-bridge next to ALGOm.");
+        set_status(ctrl, "Could not start ALGO(m)", "Missing engine binary next to ALGOm.");
         return;
     }
 
@@ -379,7 +379,7 @@ static void on_start_clicked(GtkButton *btn, gpointer data) {
     GPid pid = 0;
     GError *err = NULL;
     if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, &err)) {
-        set_status(ctrl, "Could not start nanos", err ? err->message : "Launch failed.");
+        set_status(ctrl, "Could not start ALGO(m)", err ? err->message : "Launch failed.");
         if (err) g_error_free(err);
         update_buttons(ctrl);
         return;
@@ -387,7 +387,7 @@ static void on_start_clicked(GtkButton *btn, gpointer data) {
     ctrl->server_pid = pid;
     ctrl->stopping_server = false;
     ctrl->child_watch_id = g_child_watch_add(pid, on_child_exit, ctrl);
-    set_status(ctrl, "nanos is running", "Connect ALGO(n) to 127.0.0.1:11435.");
+    set_status(ctrl, "ALGO(m) is running", "Ready for ALGO(n) on this device (127.0.0.1:11435).");
     update_buttons(ctrl);
 }
 
@@ -396,7 +396,7 @@ static void on_stop_clicked(GtkButton *btn, gpointer data) {
     AlgoController *ctrl = (AlgoController *)data;
     if (ctrl->server_pid <= 0) return;
     ctrl->stopping_server = true;
-    set_status(ctrl, "Stopping nanos...", NULL);
+    set_status(ctrl, "Stopping ALGO(m)...", NULL);
     gtk_widget_set_sensitive(ctrl->stop_button, FALSE);
     kill(ctrl->server_pid, SIGTERM);
 }
@@ -447,16 +447,16 @@ int main(int argc, char **argv) {
     gtk_widget_set_halign(title, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(root), title, FALSE, FALSE, 0);
 
-    GtkWidget *subtitle = gtk_label_new("Your local AI model runner");
+    GtkWidget *subtitle = gtk_label_new("Private on-device AI engine for ALGO(n)");
     gtk_widget_set_halign(subtitle, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(root), subtitle, FALSE, FALSE, 0);
 
-    ctrl.status_label = gtk_label_new("Checking model...");
+    ctrl.status_label = gtk_label_new("Checking local model...");
     gtk_widget_set_halign(ctrl.status_label, GTK_ALIGN_START);
     gtk_widget_set_margin_top(ctrl.status_label, 12);
     gtk_box_pack_start(GTK_BOX(root), ctrl.status_label, FALSE, FALSE, 0);
 
-    ctrl.detail_label = gtk_label_new("The model stays on this computer.");
+    ctrl.detail_label = gtk_label_new("Your AI runs privately on this computer — zero cloud calls.");
     gtk_label_set_line_wrap(GTK_LABEL(ctrl.detail_label), TRUE);
     gtk_widget_set_halign(ctrl.detail_label, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(root), ctrl.detail_label, FALSE, FALSE, 0);
@@ -467,9 +467,9 @@ int main(int argc, char **argv) {
 
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_set_margin_top(buttons, 10);
-    ctrl.start_button = gtk_button_new_with_label("Start nanos");
-    ctrl.stop_button = gtk_button_new_with_label("Stop nanos");
-    ctrl.download_button = gtk_button_new_with_label("Download model");
+    ctrl.start_button = gtk_button_new_with_label("Start ALGO(m)");
+    ctrl.stop_button = gtk_button_new_with_label("Stop ALGO(m)");
+    ctrl.download_button = gtk_button_new_with_label("Download Model");
     g_signal_connect(ctrl.start_button, "clicked", G_CALLBACK(on_start_clicked), &ctrl);
     g_signal_connect(ctrl.stop_button, "clicked", G_CALLBACK(on_stop_clicked), &ctrl);
     g_signal_connect(ctrl.download_button, "clicked", G_CALLBACK(on_download_clicked), &ctrl);
@@ -478,7 +478,7 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(buttons), ctrl.download_button, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(root), buttons, FALSE, FALSE, 0);
 
-    GtkWidget *footer = gtk_label_new("For the local ALGO(n) experiment: 127.0.0.1:11435");
+    GtkWidget *footer = gtk_label_new("100% private on-device AI · Local endpoint 127.0.0.1:11435");
     gtk_widget_set_halign(footer, GTK_ALIGN_START);
     gtk_widget_set_margin_top(footer, 12);
     gtk_box_pack_end(GTK_BOX(root), footer, FALSE, FALSE, 0);

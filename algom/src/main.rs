@@ -244,6 +244,49 @@ struct LoadedModel {
     engine: Option<LlmEngine>,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct TokenTurn {
+    prompt_tokens: u64,
+    gen_tokens: u64,
+    tok_per_sec: f64,
+}
+
+#[derive(Default)]
+struct TokenMetrics {
+    total_prompt_tokens: u64,
+    total_gen_tokens: u64,
+    last_prompt_tokens: u64,
+    last_gen_tokens: u64,
+    last_tok_per_sec: f64,
+    requests_count: u64,
+    recent_turns: Vec<TokenTurn>,
+}
+
+impl TokenMetrics {
+    fn record(&mut self, prompt_tokens: u64, gen_tokens: u64, elapsed_secs: f64) {
+        let tps = if elapsed_secs > 0.01 && gen_tokens > 0 {
+            (gen_tokens as f64 / elapsed_secs * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(prompt_tokens);
+        self.total_gen_tokens = self.total_gen_tokens.saturating_add(gen_tokens);
+        self.last_prompt_tokens = prompt_tokens;
+        self.last_gen_tokens = gen_tokens;
+        self.last_tok_per_sec = tps;
+        self.requests_count = self.requests_count.saturating_add(1);
+        self.recent_turns.push(TokenTurn {
+            prompt_tokens,
+            gen_tokens,
+            tok_per_sec: tps,
+        });
+        if self.recent_turns.len() > 16 {
+            let excess = self.recent_turns.len() - 16;
+            self.recent_turns.drain(0..excess);
+        }
+    }
+}
+
 struct AppState {
     loaded: Mutex<LoadedModel>,
     selected_model: Mutex<&'static str>,
@@ -251,6 +294,37 @@ struct AppState {
     context_window: u32,
     slot: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
+    metrics: Mutex<TokenMetrics>,
+}
+
+async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let active_model = state.selected_model.lock().map(|g| *g).unwrap_or(MODEL_LFM3);
+    let snap = state.metrics.lock().ok();
+    if let Some(m) = snap {
+        Json(json!({
+            "model": active_model,
+            "context_window": state.context_window,
+            "total_prompt_tokens": m.total_prompt_tokens,
+            "total_gen_tokens": m.total_gen_tokens,
+            "last_prompt_tokens": m.last_prompt_tokens,
+            "last_gen_tokens": m.last_gen_tokens,
+            "last_tok_per_sec": m.last_tok_per_sec,
+            "requests_count": m.requests_count,
+            "recent_turns": m.recent_turns,
+        }))
+    } else {
+        Json(json!({
+            "model": active_model,
+            "context_window": state.context_window,
+            "total_prompt_tokens": 0,
+            "total_gen_tokens": 0,
+            "last_prompt_tokens": 0,
+            "last_gen_tokens": 0,
+            "last_tok_per_sec": 0.0,
+            "requests_count": 0,
+            "recent_turns": [],
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -406,7 +480,42 @@ fn detect_total_ram_mib() -> Option<u64> {
         let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
         Some(bytes / (1024 * 1024))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 && status.ull_total_phys > 0 {
+            Some(status.ull_total_phys / (1024 * 1024))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
     }
@@ -419,7 +528,7 @@ fn resolve_context_window(is_macos: bool, env_ctx: Option<u32>, total_ram_mib: O
     if total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 4608) {
         return 3072;
     }
-    if !is_macos && total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 8704) {
+    if total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 8704) {
         return 4096;
     }
     if is_macos { 8192 } else { 6144 }
@@ -662,6 +771,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         });
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let t_start = std::time::Instant::now();
             let res = engine
                 .loaded
                 .lock()
@@ -682,6 +792,9 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             let _ = forward_handle.join();
             match res {
                 Ok(reply) if reply.stop_reason != "error" && reply.stop_reason != "cancelled" => {
+                    if let Ok(mut m) = engine.metrics.lock() {
+                        m.record(reply.prompt_tokens as u64, reply.gen_tokens as u64, t_start.elapsed().as_secs_f64());
+                    }
                     let done_line = format!(
                         "{}\n",
                         json!({"model": active_model, "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": reply.stop_reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens})
@@ -711,6 +824,8 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     }
 
     let _drop_cancel = CancelDropGuard(cancel_flag);
+    let t_start = std::time::Instant::now();
+    let metrics_state = Arc::clone(&engine);
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         engine
@@ -731,6 +846,9 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             if reply.stop_reason == "error" {
                 return (StatusCode::SERVICE_UNAVAILABLE, "Model generation failed")
                     .into_response();
+            }
+            if let Ok(mut m) = metrics_state.metrics.lock() {
+                m.record(reply.prompt_tokens as u64, reply.gen_tokens as u64, t_start.elapsed().as_secs_f64());
             }
             let reason = reply.stop_reason;
             let (content, tool_calls) = if active_model == MODEL_LFM3 && !structured {
@@ -814,6 +932,7 @@ async fn main() -> anyhow::Result<()> {
         .allow_headers([header::CONTENT_TYPE]);
     let app = Router::new()
         .route("/api/tags", get(tags))
+        .route("/api/metrics", get(metrics_endpoint))
         .route("/api/model", post(set_model))
         .route("/api/chat", post(chat))
         .route("/api/generate", post(reset_context))
@@ -830,6 +949,7 @@ async fn main() -> anyhow::Result<()> {
             context_window,
             slot: Arc::new(Semaphore::new(1)),
             waiting: Arc::new(Semaphore::new(4)),
+            metrics: Mutex::new(TokenMetrics::default()),
         }));
     let port: u16 = env::var("ALGO_M_PORT")
         .ok()
@@ -866,6 +986,7 @@ mod tests {
     fn adapts_context_window_for_low_ram_college_pcs() {
         assert_eq!(resolve_context_window(false, None, Some(4096)), 3072);
         assert_eq!(resolve_context_window(false, None, Some(8192)), 4096);
+        assert_eq!(resolve_context_window(true, None, Some(8192)), 4096);
         assert_eq!(resolve_context_window(false, None, Some(16384)), 6144);
         assert_eq!(resolve_context_window(false, None, None), 6144);
         assert_eq!(resolve_context_window(true, None, Some(16384)), 8192);

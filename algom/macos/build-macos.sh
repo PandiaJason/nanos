@@ -35,6 +35,6 @@ PLIST
 cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
 cp "$cargo_target/release/algo-nanos-bridge" "$app_path/Contents/Resources/algo-nanos-bridge"
 cp "$bridge_dir/assets/ALGOm.icns" "$app_path/Contents/Resources/ALGOm.icns"
-clang -fno-modules -fobjc-arc -Wno-deprecated-declarations -framework Cocoa "$script_dir/ALGOm.m" -o "$app_path/Contents/MacOS/ALGOm"
+clang -fno-modules -fobjc-arc -Wno-deprecated-declarations -framework Cocoa -framework QuartzCore -framework IOKit "$script_dir/ALGOm.m" -o "$app_path/Contents/MacOS/ALGOm"
 codesign --force --deep --sign - "$app_path" >/dev/null
 printf 'Built %s\n' "$app_path"

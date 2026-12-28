@@ -356,12 +356,12 @@ static DWORD WINAPI wait_server_worker(LPVOID proc_handle) {
 static void start_server(void) {
     if (!g_model_ready || g_server_process) return;
     EnableWindow(g_start_btn, FALSE);
-    SetWindowTextW(g_status, L"Starting nanos...");
+    SetWindowTextW(g_status, L"Starting ALGO(m)...");
     SetWindowTextW(g_detail, L"Checking local port 11435.");
 
     if (port_11435_in_use()) {
-        SetWindowTextW(g_status, L"Port 11435 is already in use");
-        SetWindowTextW(g_detail, L"Stop the other local service before starting nanos.");
+        SetWindowTextW(g_status, L"ALGO(m) is already running");
+        SetWindowTextW(g_detail, L"Another local instance is active on port 11435.");
         update_buttons();
         return;
     }
@@ -374,8 +374,8 @@ static void start_server(void) {
     wchar_t bridge_path[MAX_PATH];
     swprintf_s(bridge_path, MAX_PATH, L"%s\\algo-nanos-bridge.exe", exe_dir);
     if (GetFileAttributesW(bridge_path) == INVALID_FILE_ATTRIBUTES) {
-        SetWindowTextW(g_status, L"Could not start nanos");
-        SetWindowTextW(g_detail, L"Missing algo-nanos-bridge.exe next to ALGOm.exe.");
+        SetWindowTextW(g_status, L"Could not start ALGO(m)");
+        SetWindowTextW(g_detail, L"Missing engine binary next to ALGOm.exe.");
         update_buttons();
         return;
     }
@@ -389,8 +389,8 @@ static void start_server(void) {
     si.cb = sizeof(si);
 
     if (!CreateProcessW(bridge_path, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, exe_dir, &si, &pi)) {
-        SetWindowTextW(g_status, L"Could not start nanos");
-        SetWindowTextW(g_detail, L"Could not launch algo-nanos-bridge.exe.");
+        SetWindowTextW(g_status, L"Could not start ALGO(m)");
+        SetWindowTextW(g_detail, L"Could not launch the local ALGO(m) engine.");
         update_buttons();
         return;
     }
@@ -399,8 +399,8 @@ static void start_server(void) {
     g_server_process = pi.hProcess;
     g_stopping_server = false;
 
-    SetWindowTextW(g_status, L"nanos is running");
-    SetWindowTextW(g_detail, L"Connect ALGO(n) to 127.0.0.1:11435.");
+    SetWindowTextW(g_status, L"ALGO(m) is running");
+    SetWindowTextW(g_detail, L"Ready for ALGO(n) on this device (127.0.0.1:11435).");
     update_buttons();
 
     HANDLE waiter = CreateThread(NULL, 0, wait_server_worker, pi.hProcess, 0, NULL);
@@ -410,7 +410,7 @@ static void start_server(void) {
 static void stop_server(void) {
     if (!g_server_process) return;
     g_stopping_server = true;
-    SetWindowTextW(g_status, L"Stopping nanos...");
+    SetWindowTextW(g_status, L"Stopping ALGO(m)...");
     EnableWindow(g_stop_btn, FALSE);
     TerminateProcess(g_server_process, 0);
 }
@@ -426,16 +426,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_font_small = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
             HWND title = CreateWindowW(L"STATIC", L"ALGO(m)", WS_VISIBLE | WS_CHILD, 28, 22, 460, 32, hwnd, NULL, inst, NULL);
-            HWND sub = CreateWindowW(L"STATIC", L"Your local AI model runner", WS_VISIBLE | WS_CHILD, 28, 56, 460, 22, hwnd, NULL, inst, NULL);
-            g_status = CreateWindowW(L"STATIC", L"Checking model...", WS_VISIBLE | WS_CHILD, 28, 96, 460, 26, hwnd, NULL, inst, NULL);
-            g_detail = CreateWindowW(L"STATIC", L"The model stays on this computer.", WS_VISIBLE | WS_CHILD, 28, 126, 460, 36, hwnd, NULL, inst, NULL);
+            HWND sub = CreateWindowW(L"STATIC", L"Private on-device AI engine for ALGO(n)", WS_VISIBLE | WS_CHILD, 28, 56, 460, 22, hwnd, NULL, inst, NULL);
+            g_status = CreateWindowW(L"STATIC", L"Checking local model...", WS_VISIBLE | WS_CHILD, 28, 96, 460, 26, hwnd, NULL, inst, NULL);
+            g_detail = CreateWindowW(L"STATIC", L"Your AI runs privately on this computer — zero cloud calls.", WS_VISIBLE | WS_CHILD, 28, 126, 460, 36, hwnd, NULL, inst, NULL);
             g_progress = CreateWindowExW(0, PROGRESS_CLASSW, NULL, WS_CHILD, 28, 168, 460, 14, hwnd, (HMENU)IDC_PROGRESS, inst, NULL);
             SendMessageW(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
-            g_start_btn = CreateWindowW(L"BUTTON", L"Start nanos", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 28, 200, 138, 34, hwnd, (HMENU)IDC_START_BTN, inst, NULL);
-            g_stop_btn = CreateWindowW(L"BUTTON", L"Stop nanos", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 178, 200, 138, 34, hwnd, (HMENU)IDC_STOP_BTN, inst, NULL);
-            g_download_btn = CreateWindowW(L"BUTTON", L"Download model", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 328, 200, 160, 34, hwnd, (HMENU)IDC_DOWNLOAD_BTN, inst, NULL);
-            HWND footer = CreateWindowW(L"STATIC", L"For the local ALGO(n) experiment: 127.0.0.1:11435", WS_VISIBLE | WS_CHILD, 28, 256, 460, 20, hwnd, NULL, inst, NULL);
+            g_start_btn = CreateWindowW(L"BUTTON", L"Start ALGO(m)", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 28, 200, 138, 34, hwnd, (HMENU)IDC_START_BTN, inst, NULL);
+            g_stop_btn = CreateWindowW(L"BUTTON", L"Stop ALGO(m)", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 178, 200, 138, 34, hwnd, (HMENU)IDC_STOP_BTN, inst, NULL);
+            g_download_btn = CreateWindowW(L"BUTTON", L"Download Model", WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 328, 200, 160, 34, hwnd, (HMENU)IDC_DOWNLOAD_BTN, inst, NULL);
+            HWND footer = CreateWindowW(L"STATIC", L"100% private on-device AI · Local endpoint 127.0.0.1:11435", WS_VISIBLE | WS_CHILD, 28, 256, 460, 20, hwnd, NULL, inst, NULL);
 
             SendMessageW(title, WM_SETFONT, (WPARAM)g_font_title, TRUE);
             SendMessageW(sub, WM_SETFONT, (WPARAM)g_font_body, TRUE);
@@ -493,7 +493,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_server_process = NULL;
                 bool expected = g_stopping_server || ((DWORD)wParam == 0);
                 g_stopping_server = false;
-                SetWindowTextW(g_status, expected ? L"nanos stopped" : L"nanos stopped unexpectedly");
+                SetWindowTextW(g_status, expected ? L"ALGO(m) stopped" : L"ALGO(m) stopped unexpectedly");
                 SetWindowTextW(g_detail, L"The local server is off.");
                 update_buttons();
             }
