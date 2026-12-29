@@ -39,9 +39,9 @@ chmod 755 "$out_dir/algo-nanos-bridge"
 # Bundle dynamic ggml/llama backend shared libraries (and SONAME symlinks) next to algo-nanos-bridge
 find "$cargo_target/release" \( -type f -o -type l \) \( -name 'libggml*.so*' -o -name 'libllama*.so*' \) 2>/dev/null | while IFS= read -r lib; do
   base=$(basename "$lib")
-  if [ ! -e "$out_dir/$base" ]; then
+  if [ ! -e "$out_dir/$base" ] && [ ! -L "$out_dir/$base" ]; then
     cp -P "$lib" "$out_dir/$base"
-    chmod 755 "$out_dir/$base"
+    [ -L "$out_dir/$base" ] || chmod 755 "$out_dir/$base"
     printf 'Bundled backend SO: %s\n' "$base"
   fi
 done
