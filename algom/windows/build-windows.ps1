@@ -48,7 +48,7 @@ $outExe = Join-Path $OutDir "ALGOm.exe"
 if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
   $resFile = Join-Path $OutDir "ALGOm.res"
   & rc.exe /nologo /fo $resFile $srcRc
-  & cl.exe /nologo /O2 /W3 $srcC $resFile /Fe:$outExe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib wininet.lib bcrypt.lib ws2_32.lib psapi.lib iphlpapi.lib
+  & cl.exe /nologo /O2 /W3 /utf-8 $srcC $resFile /Fe:$outExe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib wininet.lib bcrypt.lib ws2_32.lib psapi.lib iphlpapi.lib
   Remove-Item $resFile -ErrorAction SilentlyContinue
 } elseif (Get-Command gcc.exe -ErrorAction SilentlyContinue) {
   $resObj = Join-Path $OutDir "ALGOm.res.o"

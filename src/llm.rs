@@ -160,15 +160,16 @@ impl LlmEngine {
                         ctx_params = ctx_params.with_n_batch(batch_cap);
                         ctx_params = ctx_params.with_n_ubatch(batch_cap.min(512));
                     }
-                    // Enable Flash Attention + Q8_0 KV cache on both GPU and CPU to halve KV memory bandwidth
-                    // on low-spec DDR3/DDR4 8 GB student laptops (e.g. Intel i5-4460, Ryzen 3, Core 3).
-                    ctx_params = ctx_params.with_flash_attention_policy(1);
+                    // Use AUTO Flash Attention (-1) + F16 KV cache: LFM3 is a hybrid Conv+Attention model
+                    // with only 6 attention layers (< 30 MB F16 KV at 6144 ctx), so F16 avoids Q8_0
+                    // dequantization overhead and lets Vulkan/CPU pick its fastest kernel automatically.
+                    ctx_params = ctx_params.with_flash_attention_policy(-1);
                     ctx_params = ctx_params.with_n_threads(n_cpu_threads);
                     ctx_params = ctx_params.with_n_threads_batch(n_cpu_threads_batch);
                     // Disable internal perf timing collection to reduce overhead
                     ctx_params = ctx_params.with_no_perf(true);
-                    ctx_params = ctx_params.with_type_k(KvCacheType::Q8_0);
-                    ctx_params = ctx_params.with_type_v(KvCacheType::Q8_0);
+                    ctx_params = ctx_params.with_type_k(KvCacheType::F16);
+                    ctx_params = ctx_params.with_type_v(KvCacheType::F16);
 
                     let mut ctx = model
                         .new_context(&backend, ctx_params)
@@ -185,7 +186,7 @@ impl LlmEngine {
                     let mut turns_since_full_reset: u32 = 0;
 
                     info!(
-                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn=enabled, kv=Q8_0).",
+                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn=auto, kv=F16).",
                         context_window,
                         batch_cap,
                         n_cpu_threads,
@@ -1166,10 +1167,20 @@ fn select_execution_target(
 
     let min_bytes = MIN_DEDICATED_GPU_MIB * 1024 * 1024;
     let full_bytes = FULL_OFFLOAD_GPU_MIB * 1024 * 1024;
+    let min_igpu_bytes = 2048 * 1024 * 1024;
     if let Some(dev) = devices
         .iter()
-        .filter(|d| d.device_type == LlamaBackendDeviceType::Gpu && d.memory_total >= min_bytes)
+        .filter(|d| {
+            (d.device_type == LlamaBackendDeviceType::Gpu && d.memory_total >= min_bytes)
+                || (d.device_type == LlamaBackendDeviceType::IntegratedGpu
+                    && d.memory_total >= min_igpu_bytes)
+        })
         .max_by_key(|d| {
+            let type_rank = if d.device_type == LlamaBackendDeviceType::Gpu {
+                2u8
+            } else {
+                1u8
+            };
             let backend_rank = if d.backend.eq_ignore_ascii_case("CUDA") {
                 2u8
             } else if d.backend.eq_ignore_ascii_case("Vulkan") {
@@ -1177,7 +1188,7 @@ fn select_execution_target(
             } else {
                 0u8
             };
-            (backend_rank, d.memory_total)
+            (type_rank, backend_rank, d.memory_total)
         })
     {
         let auto_layers = if dev.memory_total >= full_bytes { 99 } else { 14 };

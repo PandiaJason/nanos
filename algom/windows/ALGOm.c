@@ -799,7 +799,7 @@ static void paint_ui(HWND hwnd) {
     SelectObject(hdc, g_font_card_title);
     SetTextColor(hdc, RGB(15, 23, 42));
     RECT c3_t = { 38, 308, 300, 328 };
-    DrawTextW(hdc, L"Token Usage & Map", -1, &c3_t, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(hdc, L"Token Usage & Map", -1, &c3_t, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     wchar_t tps_buf[32];
     swprintf_s(tps_buf, 32, L"%.1f tok/s", g_last_tok_s);
