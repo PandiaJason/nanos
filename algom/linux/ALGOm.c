@@ -63,8 +63,10 @@ typedef struct {
     guint child_watch_id;
     guint metrics_timer_id;
     bool model_ready;
+    bool checking_model;
     bool downloading;
     bool stopping_server;
+    bool auto_start_after_download;
     bool is_minimized;
     gint cancel_download;
 
@@ -141,14 +143,9 @@ static gboolean find_bridge_binary(char *out, size_t out_len) {
 
 static void update_buttons(AlgoController *ctrl) {
     gboolean running = ctrl->server_pid > 0;
-    gtk_widget_set_sensitive(ctrl->start_button, ctrl->model_ready && !running && !ctrl->downloading);
+    gtk_widget_set_sensitive(ctrl->start_button, !ctrl->checking_model && !running && !ctrl->downloading);
     gtk_widget_set_sensitive(ctrl->stop_button, running);
-    if (!ctrl->model_ready && !running) {
-        gtk_widget_show(ctrl->download_button);
-        gtk_widget_set_sensitive(ctrl->download_button, !ctrl->downloading);
-    } else {
-        gtk_widget_hide(ctrl->download_button);
-    }
+    gtk_widget_hide(ctrl->download_button);
 }
 
 static void set_status(AlgoController *ctrl, const char *status, const char *detail) {
@@ -177,6 +174,8 @@ static gboolean verify_model_sha256(const char *path) {
     return ok;
 }
 
+static void start_server_now(AlgoController *ctrl);
+
 static gboolean apply_ui_update(gpointer data) {
     UiUpdate *u = (UiUpdate *)data;
     AlgoController *ctrl = u->ctrl;
@@ -188,9 +187,14 @@ static gboolean apply_ui_update(gpointer data) {
         gtk_widget_hide(ctrl->progress_bar);
     }
     if (u->done) {
+        ctrl->checking_model = false;
         ctrl->model_ready = u->model_ready;
         ctrl->downloading = u->downloading;
         update_buttons(ctrl);
+        if (ctrl->model_ready && ctrl->auto_start_after_download && ctrl->server_pid <= 0) {
+            ctrl->auto_start_after_download = false;
+            start_server_now(ctrl);
+        }
     }
     g_free(u->status);
     g_free(u->detail);
@@ -257,6 +261,7 @@ static gpointer check_model_thread(gpointer data) {
 }
 
 static void check_model(AlgoController *ctrl) {
+    ctrl->checking_model = true;
     ctrl->model_ready = false;
     update_buttons(ctrl);
     set_status(ctrl, "Checking model...", "Liquid AI LFM3 1.7B stays privately on this computer.");
@@ -780,9 +785,7 @@ static void on_child_exit(GPid pid, gint status, gpointer data) {
     update_buttons(ctrl);
 }
 
-static void on_start_clicked(GtkButton *btn, gpointer data) {
-    (void)btn;
-    AlgoController *ctrl = (AlgoController *)data;
+static void start_server_now(AlgoController *ctrl) {
     if (!ctrl->model_ready || ctrl->server_pid > 0) return;
     if (port_11435_in_use()) {
         set_status(ctrl, "ALGO(m) is already running", "Another local instance is active on port 11435.");
@@ -808,6 +811,16 @@ static void on_start_clicked(GtkButton *btn, gpointer data) {
     ctrl->child_watch_id = g_child_watch_add(pid, on_child_exit, ctrl);
     set_status(ctrl, "ALGO(m) is running", "Using Liquid AI LFM3 1.7B · Open ALGO(n) in your browser");
     update_buttons(ctrl);
+}
+
+static void on_start_clicked(GtkButton *btn, gpointer data) {
+    AlgoController *ctrl = (AlgoController *)data;
+    if (ctrl->model_ready) {
+        start_server_now(ctrl);
+    } else if (!ctrl->downloading && !ctrl->checking_model && ctrl->server_pid <= 0) {
+        ctrl->auto_start_after_download = true;
+        on_download_clicked(btn, data);
+    }
 }
 
 static void on_stop_clicked(GtkButton *btn, gpointer data) {

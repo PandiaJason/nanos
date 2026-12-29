@@ -78,8 +78,10 @@ static HANDLE g_server_process = NULL;
 static HANDLE g_job = NULL;
 static volatile LONG g_cancel_download = 0;
 static bool g_model_ready = false;
+static bool g_checking_model = true;
 static bool g_downloading = false;
 static bool g_stopping_server = false;
+static bool g_auto_start_after_download = false;
 
 static wchar_t g_status_text[128] = L"Checking local model...";
 static wchar_t g_detail_text[256] = L"Liquid AI LFM3 1.7B · Open ALGO(n) in your browser";
@@ -123,10 +125,9 @@ static void set_status_detail(const wchar_t *status, const wchar_t *detail) {
 
 static void update_buttons(void) {
     BOOL running = g_server_process != NULL;
-    EnableWindow(g_start_btn, g_model_ready && !running && !g_downloading);
+    EnableWindow(g_start_btn, !g_checking_model && !running && !g_downloading);
     EnableWindow(g_stop_btn, running);
-    ShowWindow(g_download_btn, (!g_model_ready && !running) ? SW_SHOW : SW_HIDE);
-    EnableWindow(g_download_btn, !g_model_ready && !running && !g_downloading);
+    ShowWindow(g_download_btn, SW_HIDE);
     invalidate_window();
 }
 
@@ -266,6 +267,7 @@ static DWORD WINAPI check_model_worker(LPVOID unused) {
 }
 
 static void start_check_model(void) {
+    g_checking_model = true;
     g_model_ready = false;
     update_buttons();
     set_status_detail(L"Checking model...", L"Liquid AI LFM3 1.7B stays privately on this computer.");
@@ -936,10 +938,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == IDC_START_BTN) start_server();
+            if (id == IDC_START_BTN) {
+                if (g_model_ready) {
+                    start_server();
+                } else if (!g_downloading && !g_server_process && !g_checking_model) {
+                    InterlockedExchange(&g_cancel_download, 0);
+                    g_auto_start_after_download = true;
+                    g_downloading = true;
+                    update_buttons();
+                    SendMessageW(g_progress, PBM_SETPOS, 0, 0);
+                    ShowWindow(g_progress, SW_SHOW);
+                    set_status_detail(L"Downloading model...", L"Liquid AI LFM3 1.7B is about 1.0 GB.");
+                    HANDLE th = CreateThread(NULL, 0, download_model_worker, NULL, 0, NULL);
+                    if (th) CloseHandle(th);
+                }
+            }
             else if (id == IDC_STOP_BTN) stop_server();
             else if (id == IDC_DOWNLOAD_BTN && !g_downloading && !g_server_process) {
                 InterlockedExchange(&g_cancel_download, 0);
+                g_auto_start_after_download = true;
                 g_downloading = true;
                 update_buttons();
                 SendMessageW(g_progress, PBM_SETPOS, 0, 0);
@@ -962,9 +979,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     ShowWindow(g_progress, SW_HIDE);
                 }
                 if (u->done) {
+                    g_checking_model = false;
                     g_model_ready = u->model_ready;
                     g_downloading = u->downloading;
                     update_buttons();
+                    if (g_model_ready && g_auto_start_after_download && !g_server_process) {
+                        g_auto_start_after_download = false;
+                        start_server();
+                    }
                 } else {
                     invalidate_window();
                 }
@@ -1037,7 +1059,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     RegisterClassW(&wc);
 
     RECT rect = { 0, 0, WIN_W, WIN_H };
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRect(&rect, style, FALSE);
 
     HWND hwnd = CreateWindowExW(
