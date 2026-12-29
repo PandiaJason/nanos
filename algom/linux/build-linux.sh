@@ -22,13 +22,29 @@ for name in download_progress stale_partials; do
 done
 rm -f "$unit_test"
 
-cargo build --release --manifest-path "$bridge_dir/Cargo.toml"
+if [ "${ALGOM_ENABLE_VULKAN:-0}" = "1" ] || pkg-config --exists vulkan 2>/dev/null; then
+  printf 'Building ALGO(m) Linux bridge with Vulkan GPU + dynamic CPU fallback (portable-desktop)\n'
+  RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN" \
+    cargo build --release --features portable-desktop --manifest-path "$bridge_dir/Cargo.toml"
+else
+  cargo build --release --manifest-path "$bridge_dir/Cargo.toml"
+fi
 cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
 
 mkdir -p "$out_dir"
 cp "$cargo_target/release/algo-nanos-bridge" "$out_dir/algo-nanos-bridge"
 cp "$bridge_dir/assets/ALGOm.png" "$out_dir/ALGOm.png"
 chmod 755 "$out_dir/algo-nanos-bridge"
+
+# Bundle dynamic ggml/llama backend shared libraries next to algo-nanos-bridge
+find "$cargo_target/release" -type f \( -name 'libggml*.so*' -o -name 'libllama*.so*' \) 2>/dev/null | while IFS= read -r lib; do
+  base=$(basename "$lib")
+  if [ ! -e "$out_dir/$base" ]; then
+    cp -P "$lib" "$out_dir/$base"
+    chmod 755 "$out_dir/$base"
+    printf 'Bundled backend SO: %s\n' "$base"
+  fi
+done
 
 cc -O2 -Wall -Wextra \
   "$script_dir/ALGOm.c" \

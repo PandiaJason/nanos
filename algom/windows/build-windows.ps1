@@ -12,7 +12,15 @@ if (Test-Path $OutDir) {
   throw "Output already exists: $OutDir. Choose a different output path."
 }
 
-cargo build --release --manifest-path (Join-Path $bridgeDir "Cargo.toml")
+$cargoArgs = @("build", "--release", "--manifest-path", (Join-Path $bridgeDir "Cargo.toml"))
+if ($env:VULKAN_SDK -or $env:ALGOM_ENABLE_VULKAN -eq "1") {
+  Write-Host "Building ALGO(m) Windows bridge with Vulkan GPU + dynamic CPU fallback (portable-desktop)"
+  $cargoArgs += @("--features", "portable-desktop")
+}
+& cargo @cargoArgs
+if ($LASTEXITCODE -ne 0) {
+  throw "cargo build failed with exit code $LASTEXITCODE"
+}
 $cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $bridgeDir "target" }
 $bridgeExe = Join-Path $cargoTarget "release\algo-nanos-bridge.exe"
 if (-not (Test-Path $bridgeExe)) {
@@ -21,6 +29,17 @@ if (-not (Test-Path $bridgeExe)) {
 
 New-Item -ItemType Directory -Path $OutDir | Out-Null
 Copy-Item $bridgeExe (Join-Path $OutDir "algo-nanos-bridge.exe")
+
+# Bundle dynamic ggml/llama backend DLLs (ggml-vulkan.dll, ggml-cpu*.dll, etc.) next to algo-nanos-bridge.exe
+$releaseDir = Join-Path $cargoTarget "release"
+Get-ChildItem -Path $releaseDir -Recurse -File -Include "ggml*.dll","llama*.dll" -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime -Descending |
+  Group-Object Name |
+  ForEach-Object {
+    $srcDll = $_.Group[0].FullName
+    Copy-Item $srcDll (Join-Path $OutDir $_.Name) -Force
+    Write-Host "Bundled backend DLL: $($_.Name)"
+  }
 
 $srcC = Join-Path $scriptDir "ALGOm.c"
 $srcRc = Join-Path $scriptDir "ALGOm.rc"
