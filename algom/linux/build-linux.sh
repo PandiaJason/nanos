@@ -36,8 +36,8 @@ cp "$cargo_target/release/algo-nanos-bridge" "$out_dir/algo-nanos-bridge"
 cp "$bridge_dir/assets/ALGOm.png" "$out_dir/ALGOm.png"
 chmod 755 "$out_dir/algo-nanos-bridge"
 
-# Bundle dynamic ggml/llama backend shared libraries next to algo-nanos-bridge
-find "$cargo_target/release" -type f \( -name 'libggml*.so*' -o -name 'libllama*.so*' \) 2>/dev/null | while IFS= read -r lib; do
+# Bundle dynamic ggml/llama backend shared libraries (and SONAME symlinks) next to algo-nanos-bridge
+find "$cargo_target/release" \( -type f -o -type l \) \( -name 'libggml*.so*' -o -name 'libllama*.so*' \) 2>/dev/null | while IFS= read -r lib; do
   base=$(basename "$lib")
   if [ ! -e "$out_dir/$base" ]; then
     cp -P "$lib" "$out_dir/$base"
