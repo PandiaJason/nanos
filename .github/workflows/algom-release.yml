@@ -98,7 +98,9 @@ jobs:
         shell: pwsh
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+          CMAKE_GENERATOR: "Ninja"
           CARGO_HOME: "C:\\c"
+          CARGO_TARGET_DIR: "C:\\t"
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
           ALGOM_ENABLE_VULKAN: "1"
         run: |
